@@ -28,4 +28,7 @@ pub enum StoreError {
     /// Neither `$XDG_CONFIG_HOME` nor a home directory could be determined.
     #[error("could not determine the {0} directory")]
     NoDirectory(&'static str),
+    /// A history entry's classification or outcome could not be (de)serialized for storage.
+    #[error("history serialization: {0}")]
+    Serde(#[from] serde_json::Error),
 }

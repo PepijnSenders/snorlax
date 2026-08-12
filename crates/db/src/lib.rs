@@ -15,8 +15,10 @@ pub mod error;
 pub mod exec;
 pub mod explain;
 pub mod introspect;
+pub mod tools;
 pub mod write;
 
 pub use conn::Connection;
 pub use error::DbError;
 pub use introspect::RawCatalog;
+pub use tools::DbSchemaTools;

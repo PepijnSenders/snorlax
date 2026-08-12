@@ -7,9 +7,22 @@
 use std::sync::Arc;
 
 use snorlax_core::{
-    AppCommand, AppEvent, Classification, ConnectionInfo, HistoryMatch, ModelInfo, QueryProposal,
-    RequestId, RequestIdGen, ResultSet, SchemaDigest, SessionPolicy, WritePreflight,
+    AppCommand, AppEvent, Classification, ConnectionInfo, ExecutionGate, HistoryMatch,
+    HistoryOutcome, HistoryQuery, ModelInfo, NewHistoryEntry, PromptRequest, QueryPlan,
+    QueryProposal, RequestId, RequestIdGen, ResultSet, SchemaDigest, SchemaStats, SessionPolicy,
+    WriteOutcome, WritePreflight, WriteRequest,
 };
+
+use crate::keymap;
+
+/// How many recent history entries ride along in the LLM context at startup.
+pub const CONTEXT_HISTORY_LIMIT: usize = 20;
+/// Rows fetched per lazy page-in.
+pub const PAGE_SIZE: usize = 200;
+/// How close to the end of the buffer the cursor must get before the next page is requested.
+pub const PAGE_LOOKAHEAD: usize = 50;
+/// Ticks (at ~100ms each) before a first `ctrl+c` stops counting toward a double-tap quit.
+const QUIT_ARM_TICKS: usize = 20;
 
 /// Everything the app knows.
 pub struct AppState {
@@ -19,8 +32,12 @@ pub struct AppState {
     pub connection: Option<ConnectionInfo>,
     /// The schema digest, shared with the prompt builder.
     pub digest: Option<Arc<SchemaDigest>>,
+    /// Counts and cache state from the last schema sync.
+    pub schema: Option<SchemaStatus>,
     /// Model in use, for the status-bar badge.
     pub model: String,
+    /// LLM endpoint, for the status-bar badge.
+    pub endpoint: String,
     /// Scrollback.
     pub transcript: Transcript,
     /// The results pane.
@@ -39,39 +56,805 @@ pub struct AppState {
     pub quit_armed: bool,
     /// True once the loop should stop.
     pub should_quit: bool,
+
+    /// Groups this run's history entries.
+    pub session_id: String,
+    /// Animation counter; drives every spinner.
+    pub tick: usize,
+    /// Models offered by `/model`.
+    pub models: Vec<ModelInfo>,
+    /// Highlighted row in the `/model` popup.
+    pub model_cursor: usize,
+    /// Prior sessions for this profile, from the startup context restore.
+    pub sessions: usize,
+    /// History entries restored into the LLM context.
+    pub restored_entries: usize,
+    /// Raw model output accumulated for the current turn, for streaming SQL into the card.
+    pub stream: String,
+    /// The turn currently being recorded to history.
+    pub pending: Option<PendingTurn>,
+    /// What `$EDITOR` was opened on, so its result can be routed back.
+    pub editor: Option<EditorTarget>,
+    /// SQL kept as context by `r` (refine prompt).
+    pub refine_sql: Option<String>,
+    /// `--no-cache`: force the first schema sync to rebuild.
+    pub force_schema_on_start: bool,
+    /// True once the startup sequence finished.
+    pub startup_done: bool,
+    /// Ticks left before `quit_armed` decays.
+    quit_ticks: usize,
+}
+
+/// Counts from the last successful schema sync, for the status bar and the startup screen.
+#[derive(Debug, Clone, Copy)]
+pub struct SchemaStatus {
+    /// Table / enum / column / index counts.
+    pub stats: SchemaStats,
+    /// True when the catalog hash matched and introspection was skipped.
+    pub cache_hit: bool,
+}
+
+/// A turn being tracked so it can be written to history when it resolves.
+#[derive(Debug, Clone)]
+pub struct PendingTurn {
+    /// What the user typed, when the turn started with a prompt.
+    pub prompt: Option<String>,
+    /// The statement, once one exists.
+    pub sql: Option<String>,
+    /// Its verified classification.
+    pub classification: Classification,
+}
+
+/// What the terminal was suspended for.
+#[derive(Debug, Clone)]
+pub enum EditorTarget {
+    /// Editing the SQL on the confirm card; re-classified and re-gated on return.
+    Proposal(Box<QueryProposal>),
+    /// Editing SQL pulled out of the history overlay.
+    History,
 }
 
 impl AppState {
     /// Build the initial state from a resolved session.
     #[must_use]
     pub fn new(policy: SessionPolicy, model: String) -> Self {
-        let _ = (policy, model);
-        todo!("initialise every pane empty, focus on the prompt")
+        Self {
+            policy,
+            connection: None,
+            digest: None,
+            schema: None,
+            model,
+            endpoint: String::new(),
+            transcript: Transcript::default(),
+            table: TableState::default(),
+            prompt: PromptState::default(),
+            focus: Focus::Prompt,
+            overlay: Overlay::None,
+            inflight: None,
+            ids: RequestIdGen::new(),
+            quit_armed: false,
+            should_quit: false,
+            session_id: new_session_id(),
+            tick: 0,
+            models: Vec::new(),
+            model_cursor: 0,
+            sessions: 0,
+            restored_entries: 0,
+            stream: String::new(),
+            pending: None,
+            editor: None,
+            refine_sql: None,
+            force_schema_on_start: false,
+            startup_done: false,
+            quit_ticks: 0,
+        }
     }
 
     /// The whole state machine. Returns the side effects to perform.
     pub fn update(&mut self, event: AppEvent) -> Vec<AppCommand> {
-        let _ = event;
-        todo!("dispatch on the event, delegating keys to keymap::handle")
+        match event {
+            AppEvent::Tick => {
+                self.tick = self.tick.wrapping_add(1);
+                if self.quit_armed {
+                    self.quit_ticks = self.quit_ticks.saturating_sub(1);
+                    if self.quit_ticks == 0 {
+                        self.quit_armed = false;
+                    }
+                }
+                Vec::new()
+            }
+            AppEvent::Key(key) => {
+                let (commands, consumed) = keymap::handle(self, key);
+                if !consumed {
+                    self.prompt.feed(key);
+                }
+                commands
+            }
+            AppEvent::Paste(text) => {
+                if self.accepts_typing() {
+                    self.prompt.input.insert_str(text.replace('\n', " "));
+                }
+                Vec::new()
+            }
+            AppEvent::Resize { .. } => Vec::new(),
+
+            // ── startup ──────────────────────────────────────────────────────────────────
+            AppEvent::Connected(info) => {
+                self.transcript.push(Turn::Info(format!(
+                    "{} ({}, {}ms)",
+                    info,
+                    if info.tls { "tls" } else { "no tls" },
+                    info.connect_ms
+                )));
+                self.connection = Some(*info);
+                self.transcript.push(Turn::Tool {
+                    summary: "schema sync — describing pg_catalog".to_string(),
+                    done: false,
+                    ok: true,
+                });
+                vec![AppCommand::RefreshSchema {
+                    force: self.force_schema_on_start,
+                }]
+            }
+            AppEvent::ConnectFailed(message) => {
+                self.transcript.push(Turn::Error(format!(
+                    "could not connect: {message} — check the DSN and that postgres is reachable"
+                )));
+                self.startup_done = true;
+                Vec::new()
+            }
+            AppEvent::SchemaSyncStarted => {
+                if !self.transcript.has_running_tool() {
+                    self.transcript.push(Turn::Tool {
+                        summary: "schema sync — describing pg_catalog".to_string(),
+                        done: false,
+                        ok: true,
+                    });
+                }
+                Vec::new()
+            }
+            AppEvent::SchemaSynced {
+                digest,
+                cache_hit,
+                stats,
+            } => {
+                self.transcript.finish_tool(true);
+                self.transcript.push(Turn::Info(format!(
+                    "schema sync — {} tables · {} enums · {} indexes{}",
+                    stats.tables,
+                    stats.enums,
+                    stats.indexes,
+                    if cache_hit {
+                        " (cache hit — catalog hash unchanged)"
+                    } else {
+                        " (rebuilt — catalog changed)"
+                    }
+                )));
+                self.digest = Some(digest);
+                self.schema = Some(SchemaStatus { stats, cache_hit });
+                if self.startup_done {
+                    Vec::new()
+                } else {
+                    vec![AppCommand::RestoreContext {
+                        limit: CONTEXT_HISTORY_LIMIT,
+                    }]
+                }
+            }
+            AppEvent::SchemaSyncFailed(message) => {
+                self.transcript.finish_tool(false);
+                self.transcript
+                    .push(Turn::Error(format!("schema sync failed: {message}")));
+                if self.startup_done {
+                    Vec::new()
+                } else {
+                    vec![AppCommand::RestoreContext {
+                        limit: CONTEXT_HISTORY_LIMIT,
+                    }]
+                }
+            }
+            AppEvent::HistoryRestored { entries, sessions } => {
+                self.sessions = sessions;
+                self.restored_entries = entries.len();
+                let last = entries
+                    .first()
+                    .and_then(|e| e.prompt.clone())
+                    .map(|p| format!(" · last: {p:?}"))
+                    .unwrap_or_default();
+                self.transcript.push(Turn::Info(format!(
+                    "context restored — {sessions} prior sessions · {} entries{last}",
+                    entries.len()
+                )));
+                self.transcript.push(Turn::Info(format!(
+                    "mode — {} · writes {} · {}",
+                    self.policy.confirm_mode.label(),
+                    match self.policy.writes {
+                        snorlax_core::WritePolicy::Never => "never",
+                        snorlax_core::WritePolicy::UnlockPerStatement => "unlock-per-statement",
+                    },
+                    if self.policy.allow_danger {
+                        "danger allowed"
+                    } else {
+                        "dangerous refused"
+                    }
+                )));
+                self.startup_done = true;
+                Vec::new()
+            }
+
+            // ── llm ──────────────────────────────────────────────────────────────────────
+            AppEvent::LlmStarted(id) => {
+                self.inflight = Some(id);
+                self.transcript
+                    .push(Turn::Thinking("thinking…".to_string()));
+                Vec::new()
+            }
+            AppEvent::LlmDelta { request_id, text } => {
+                if self.is_stale(request_id) {
+                    return Vec::new();
+                }
+                self.stream.push_str(&text);
+                if let Some(sql) = partial_sql(&self.stream) {
+                    self.stream_into_card(request_id, &sql);
+                }
+                Vec::new()
+            }
+            AppEvent::LlmToolCall { request_id, call } => {
+                if self.is_stale(request_id) {
+                    return Vec::new();
+                }
+                self.transcript.finish_thinking();
+                self.transcript.push(Turn::Tool {
+                    summary: call.summary(),
+                    done: false,
+                    ok: true,
+                });
+                Vec::new()
+            }
+            AppEvent::LlmToolResult {
+                request_id, ok, ..
+            } => {
+                if self.is_stale(request_id) {
+                    return Vec::new();
+                }
+                self.transcript.finish_tool(ok);
+                Vec::new()
+            }
+            AppEvent::LlmPlanReady { request_id, plan } => {
+                if self.is_stale(request_id) {
+                    return Vec::new();
+                }
+                self.transcript.finish_thinking();
+                self.stream.clear();
+                match *plan {
+                    QueryPlan::Answer(answer) => {
+                        self.overlay = Overlay::None;
+                        self.prompt.undim();
+                        self.inflight = None;
+                        self.transcript.push(Turn::Answer(answer.text));
+                        self.record(HistoryOutcome::Answered)
+                    }
+                    QueryPlan::Query(proposal) => self.gate_proposal(proposal),
+                }
+            }
+            AppEvent::LlmFailed {
+                request_id,
+                message,
+            } => {
+                if self.is_stale(request_id) {
+                    return Vec::new();
+                }
+                self.transcript.finish_thinking();
+                self.transcript.push(Turn::Error(message.clone()));
+                self.inflight = None;
+                self.stream.clear();
+                self.overlay = Overlay::None;
+                self.prompt.undim();
+                self.record(HistoryOutcome::Error { message })
+            }
+            AppEvent::ModelsListed(models) => {
+                self.models = models;
+                self.model_cursor = self
+                    .models
+                    .iter()
+                    .position(|m| m.id == self.model)
+                    .unwrap_or(0);
+                if matches!(self.overlay, Overlay::ModelPicker(_)) {
+                    self.overlay = Overlay::ModelPicker(self.models.clone());
+                }
+                Vec::new()
+            }
+
+            // ── db ───────────────────────────────────────────────────────────────────────
+            AppEvent::QueryStarted {
+                sql,
+                classification,
+                ..
+            } => {
+                self.transcript.push(Turn::Sql {
+                    sql,
+                    classification,
+                    expanded: false,
+                });
+                Vec::new()
+            }
+            AppEvent::QueryFinished { request_id, result } => {
+                if self.is_stale(request_id) {
+                    return Vec::new();
+                }
+                self.transcript
+                    .push(Turn::Result(format!("✓ {}", result.summary_line())));
+                let rows = result.rows.len() as u64;
+                let elapsed = result.elapsed_ms;
+                self.table.load(*result, request_id);
+                self.inflight = None;
+                self.focus = Focus::Table;
+                self.record(HistoryOutcome::Ok {
+                    rows,
+                    duration_ms: elapsed,
+                })
+            }
+            AppEvent::QueryPage {
+                request_id,
+                rows,
+                has_more,
+            } => {
+                if self.table.request_id != request_id {
+                    return Vec::new();
+                }
+                if let Some(results) = &mut self.table.results {
+                    results.rows.extend(rows);
+                    results.has_more = has_more;
+                }
+                self.table.paging = false;
+                Vec::new()
+            }
+            AppEvent::QueryFailed {
+                request_id,
+                message,
+            } => {
+                if self.is_stale(request_id) {
+                    return Vec::new();
+                }
+                self.transcript.push(Turn::Error(message.clone()));
+                self.inflight = None;
+                self.record(HistoryOutcome::Error { message })
+            }
+            AppEvent::WritePreflightReady {
+                request_id,
+                preflight,
+            } => {
+                if let Overlay::Guard(card) = &mut self.overlay {
+                    if card.request_id == request_id {
+                        card.preflight = Some(preflight);
+                    }
+                }
+                Vec::new()
+            }
+            AppEvent::WriteFinished {
+                request_id,
+                outcome,
+            } => {
+                if self.is_stale(request_id) {
+                    return Vec::new();
+                }
+                self.inflight = None;
+                match outcome {
+                    WriteOutcome::Committed {
+                        rows_affected,
+                        duration_ms,
+                    } => {
+                        self.transcript.push(Turn::Result(format!(
+                            "✓ committed · {rows_affected} rows affected · {duration_ms}ms · relocked"
+                        )));
+                        self.record(HistoryOutcome::Ok {
+                            rows: rows_affected,
+                            duration_ms,
+                        })
+                    }
+                    WriteOutcome::RolledBackMismatch { expected, actual } => {
+                        let message = format!(
+                            "rolled back — pre-flight expected {expected} rows, statement affected {actual}"
+                        );
+                        self.transcript.push(Turn::Error(message.clone()));
+                        self.record(HistoryOutcome::Error { message })
+                    }
+                    WriteOutcome::RolledBackError { message } => {
+                        let message = format!("rolled back — {message}");
+                        self.transcript.push(Turn::Error(message.clone()));
+                        self.record(HistoryOutcome::Error { message })
+                    }
+                }
+            }
+
+            // ── store / misc ─────────────────────────────────────────────────────────────
+            AppEvent::HistorySearchResults(matches) => {
+                if let Overlay::History(overlay) = &mut self.overlay {
+                    overlay.cursor = overlay.cursor.min(matches.len().saturating_sub(1));
+                    overlay.matches = matches;
+                }
+                Vec::new()
+            }
+            AppEvent::EditorClosed(edited) => {
+                let target = self.editor.take();
+                match (target, edited) {
+                    (Some(EditorTarget::Proposal(mut proposal)), Some(sql)) => {
+                        proposal.replace_sql(sql);
+                        self.gate_proposal(*proposal)
+                    }
+                    (Some(EditorTarget::History), Some(sql)) => {
+                        self.gate_proposal(QueryProposal::from_sql(sql))
+                    }
+                    (Some(_), None) => {
+                        self.transcript
+                            .push(Turn::Info("editor closed without saving".to_string()));
+                        self.prompt.undim();
+                        Vec::new()
+                    }
+                    (None, _) => Vec::new(),
+                }
+            }
+            AppEvent::Error(message) => {
+                self.transcript.push(Turn::Error(message));
+                Vec::new()
+            }
+            AppEvent::Quit => {
+                self.should_quit = true;
+                Vec::new()
+            }
+        }
     }
 
     /// Drop events belonging to superseded work.
     #[must_use]
     pub fn is_stale(&self, id: RequestId) -> bool {
-        let _ = id;
-        todo!("compare against self.inflight")
+        self.inflight != Some(id)
+    }
+
+    /// True when typed characters belong to the prompt bar rather than to a modal.
+    #[must_use]
+    pub fn accepts_typing(&self) -> bool {
+        matches!(self.overlay, Overlay::None) && self.focus == Focus::Prompt
     }
 
     /// Submit whatever is in the prompt bar, attaching marks and the current results.
-    fn submit_prompt(&mut self) -> Vec<AppCommand> {
-        todo!("build a PromptRequest, clear the prompt bar, push a transcript turn")
+    pub(crate) fn submit_prompt(&mut self) -> Vec<AppCommand> {
+        let text = self.prompt.text();
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return Vec::new();
+        }
+        self.prompt.clear();
+
+        if let Some(parsed) = crate::slash::parse(&text) {
+            return match parsed {
+                Ok(command) => crate::slash::execute(self, command),
+                Err(message) => {
+                    self.transcript.push(Turn::Error(message));
+                    Vec::new()
+                }
+            };
+        }
+
+        let request_id = self.ids.next();
+        self.inflight = Some(request_id);
+        self.stream.clear();
+        self.transcript.push(Turn::Prompt(text.clone()));
+
+        let selection = self.table.selection();
+        let prompt = match self.refine_sql.take() {
+            Some(sql) => format!(
+                "Refine the statement below. Keep what still applies.\n\n{sql}\n\n{text}"
+            ),
+            None => text.clone(),
+        };
+        self.pending = Some(PendingTurn {
+            prompt: Some(text),
+            sql: None,
+            classification: Classification::Read,
+        });
+
+        vec![AppCommand::SubmitPrompt(Box::new(PromptRequest {
+            request_id,
+            prompt,
+            selection,
+            result_context: self.table.results.clone().map(Box::new),
+        }))]
     }
 
     /// Apply the policy kernel to a proposal and set up the right card.
-    fn gate_proposal(&mut self, proposal: QueryProposal) -> Vec<AppCommand> {
-        let _ = proposal;
-        todo!("classify locally, call policy.gate, open confirm/guard/refusal accordingly")
+    pub(crate) fn gate_proposal(&mut self, proposal: QueryProposal) -> Vec<AppCommand> {
+        let classification = proposal.verified_classification();
+        if let Some(pending) = &mut self.pending {
+            pending.sql = Some(proposal.sql.clone());
+            pending.classification = classification;
+        } else {
+            self.pending = Some(PendingTurn {
+                prompt: None,
+                sql: Some(proposal.sql.clone()),
+                classification,
+            });
+        }
+
+        let request_id = self.inflight.unwrap_or_else(|| self.ids.next());
+        self.inflight = Some(request_id);
+
+        match self.policy.gate(classification) {
+            ExecutionGate::AutoRun => {
+                self.overlay = Overlay::None;
+                self.prompt.undim();
+                vec![AppCommand::RunQuery {
+                    request_id,
+                    sql: proposal.sql,
+                    classification,
+                    timeout_ms: timeout_ms(&self.policy, classification),
+                }]
+            }
+            ExecutionGate::Confirm => {
+                self.prompt.dim("awaiting confirmation…");
+                self.overlay = Overlay::Confirm(Box::new(ConfirmCard {
+                    proposal,
+                    streaming: false,
+                    classification,
+                    request_id,
+                }));
+                Vec::new()
+            }
+            ExecutionGate::RequireUnlock => {
+                self.prompt.dim("write guard active…");
+                let sql = proposal.sql.clone();
+                let inverse_sql = proposal.inverse_sql.clone();
+                let expected_rowcount = proposal.expected_rowcount;
+                self.overlay = Overlay::Guard(Box::new(GuardCard {
+                    proposal,
+                    preflight: None,
+                    typed: String::new(),
+                    showing_verification: false,
+                    request_id,
+                }));
+                vec![AppCommand::PreflightWrite {
+                    request_id,
+                    sql,
+                    inverse_sql,
+                    expected_rowcount,
+                }]
+            }
+            ExecutionGate::Refused(reason) => {
+                self.overlay = Overlay::None;
+                self.prompt.undim();
+                self.inflight = None;
+                self.transcript.push(Turn::Sql {
+                    sql: proposal.sql,
+                    classification,
+                    expanded: false,
+                });
+                self.transcript
+                    .push(Turn::Refused(reason.message().to_string()));
+                self.record(HistoryOutcome::Cancelled)
+            }
+        }
     }
+
+    /// Run the statement on a confirm card, re-gating it first — `enter` never bypasses the
+    /// policy kernel.
+    pub(crate) fn run_confirmed(&mut self) -> Vec<AppCommand> {
+        let Overlay::Confirm(card) = std::mem::take(&mut self.overlay) else {
+            return Vec::new();
+        };
+        let classification = card.proposal.verified_classification();
+        match self.policy.gate(classification) {
+            ExecutionGate::AutoRun | ExecutionGate::Confirm => {
+                self.prompt.undim();
+                self.inflight = Some(card.request_id);
+                vec![AppCommand::RunQuery {
+                    request_id: card.request_id,
+                    sql: card.proposal.sql,
+                    classification,
+                    timeout_ms: timeout_ms(&self.policy, classification),
+                }]
+            }
+            // The SQL changed class under us (a `$EDITOR` round-trip, a re-classification):
+            // fall back through the normal gate rather than running it.
+            _ => self.gate_proposal(card.proposal),
+        }
+    }
+
+    /// Arm a write after the unlock phrase was typed exactly.
+    pub(crate) fn arm_write(&mut self) -> Vec<AppCommand> {
+        let Overlay::Guard(card) = &self.overlay else {
+            return Vec::new();
+        };
+        if !card.is_unlocked() {
+            return Vec::new();
+        }
+        let classification = card.proposal.verified_classification();
+        if self.policy.gate(classification) != ExecutionGate::RequireUnlock {
+            let card = match std::mem::take(&mut self.overlay) {
+                Overlay::Guard(card) => card,
+                _ => return Vec::new(),
+            };
+            return self.gate_proposal(card.proposal);
+        }
+
+        let expected_rowcount = card
+            .preflight
+            .as_ref()
+            .and_then(|p| p.matched_rows)
+            .or(card.proposal.expected_rowcount);
+        let request = WriteRequest {
+            sql: card.proposal.sql.clone(),
+            classification,
+            expected_rowcount,
+            timeout_ms: self.policy.write_timeout.as_millis() as u64,
+        };
+        let request_id = card.request_id;
+        self.overlay = Overlay::None;
+        self.prompt.undim();
+        self.inflight = Some(request_id);
+        self.transcript.push(Turn::Sql {
+            sql: request.sql.clone(),
+            classification,
+            expanded: false,
+        });
+        self.transcript.push(Turn::Info(
+            "armed — BEGIN → statement → verify rowcount → COMMIT (auto-ROLLBACK on mismatch)"
+                .to_string(),
+        ));
+        vec![AppCommand::RunArmedWrite {
+            request_id,
+            request: Box::new(request),
+        }]
+    }
+
+    /// Cancel whatever card is up, recording the turn as cancelled.
+    pub(crate) fn cancel_card(&mut self) -> Vec<AppCommand> {
+        self.overlay = Overlay::None;
+        self.prompt.undim();
+        self.inflight = None;
+        self.stream.clear();
+        self.transcript.push(Turn::Info("cancelled".to_string()));
+        self.record(HistoryOutcome::Cancelled)
+    }
+
+    /// Emit the `RecordHistory` command for the pending turn, if there is one.
+    fn record(&mut self, outcome: HistoryOutcome) -> Vec<AppCommand> {
+        let Some(pending) = self.pending.take() else {
+            return Vec::new();
+        };
+        if pending.prompt.is_none() && pending.sql.is_none() {
+            return Vec::new();
+        }
+        vec![AppCommand::RecordHistory(Box::new(NewHistoryEntry {
+            profile: self.policy.profile_name.clone(),
+            session_id: self.session_id.clone(),
+            created_at: now_ms(),
+            prompt: pending.prompt,
+            sql: pending.sql,
+            classification: pending.classification,
+            outcome,
+        }))]
+    }
+
+    /// Grow (or open) the confirm card as SQL streams out of the model.
+    fn stream_into_card(&mut self, request_id: RequestId, sql: &str) {
+        match &mut self.overlay {
+            Overlay::Confirm(card) if card.request_id == request_id && card.streaming => {
+                card.proposal.sql = sql.to_string();
+                card.classification = card.proposal.verified_classification();
+            }
+            Overlay::None => {
+                self.transcript.finish_thinking();
+                self.prompt.dim("generating…");
+                let mut proposal = QueryProposal::from_sql(sql);
+                proposal.explanation = String::new();
+                let classification = proposal.verified_classification();
+                self.overlay = Overlay::Confirm(Box::new(ConfirmCard {
+                    proposal,
+                    streaming: true,
+                    classification,
+                    request_id,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    /// Open the `ctrl+r` overlay and ask for its first page.
+    pub(crate) fn open_history(&mut self) -> Vec<AppCommand> {
+        self.overlay = Overlay::History(Box::new(HistoryOverlay::opening()));
+        self.prompt.dim("history…");
+        vec![AppCommand::SearchHistory(HistoryQuery {
+            profile: Some(self.policy.profile_name.clone()),
+            text: None,
+            limit: 200,
+            before: None,
+        })]
+    }
+
+    /// Re-run the history search with the overlay's current filter.
+    pub(crate) fn refresh_history(&self) -> Vec<AppCommand> {
+        let Overlay::History(overlay) = &self.overlay else {
+            return Vec::new();
+        };
+        vec![AppCommand::SearchHistory(HistoryQuery {
+            profile: Some(self.policy.profile_name.clone()),
+            text: (!overlay.filter.is_empty()).then(|| overlay.filter.clone()),
+            limit: 200,
+            before: None,
+        })]
+    }
+
+    /// Statement timeout the status bar and the confirm card advertise.
+    #[must_use]
+    pub fn timeout_label(&self, classification: Classification) -> String {
+        let ms = timeout_ms(&self.policy, classification);
+        if ms % 1000 == 0 {
+            format!("{}s", ms / 1000)
+        } else {
+            format!("{ms}ms")
+        }
+    }
+}
+
+/// Timeout in milliseconds for a classification under this policy.
+#[must_use]
+pub fn timeout_ms(policy: &SessionPolicy, classification: Classification) -> u64 {
+    policy.timeout_for(classification).as_millis() as u64
+}
+
+/// Unix milliseconds, saturating rather than panicking on a pre-epoch clock.
+#[must_use]
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn new_session_id() -> String {
+    format!("{:x}", now_ms())
+}
+
+/// Pull the `"sql"` field out of a partially-streamed JSON plan.
+///
+/// The model's final output is one JSON object, so "stream the SQL into the confirm card" means
+/// decoding the `sql` string as it arrives — including while its closing quote is still missing.
+/// Returns `None` until the field's opening quote has been seen.
+#[must_use]
+pub fn partial_sql(buffer: &str) -> Option<String> {
+    let key = buffer.find("\"sql\"")?;
+    let rest = &buffer[key + "\"sql\"".len()..];
+    let colon = rest.find(':')?;
+    let after = &rest[colon + 1..];
+    let quote = after.find('"')?;
+    // Everything between the colon and the opening quote must be whitespace, otherwise this is
+    // some other structure that happens to mention "sql".
+    if !after[..quote].trim().is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    let mut chars = after[quote + 1..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => {}
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                        out.push(c);
+                    }
+                }
+                Some(other) => out.push(other),
+                // Trailing backslash: the escape has not arrived yet.
+                None => break,
+            },
+            other => out.push(other),
+        }
+    }
+    Some(out)
 }
 
 /// Which pane takes keys.
@@ -99,6 +882,23 @@ pub enum Overlay {
     ModelPicker(Vec<ModelInfo>),
     /// `/help`.
     Help,
+}
+
+impl Overlay {
+    /// True when a card (not a popup) is up: the prompt bar dims and the results pane yields.
+    #[must_use]
+    pub fn is_card(&self) -> bool {
+        matches!(self, Overlay::Confirm(_) | Overlay::Guard(_))
+    }
+
+    /// True when a centred popup is up and the backdrop should be dimmed.
+    #[must_use]
+    pub fn is_popup(&self) -> bool {
+        matches!(
+            self,
+            Overlay::History(_) | Overlay::ModelPicker(_) | Overlay::Help
+        )
+    }
 }
 
 /// State of the confirm card.
@@ -148,6 +948,25 @@ pub struct HistoryOverlay {
     pub cursor: usize,
     /// `tab` expanded the SQL preview.
     pub expanded: bool,
+    /// True while printable keys go to the filter rather than to the row actions.
+    pub typing: bool,
+}
+
+impl HistoryOverlay {
+    /// A freshly opened overlay: filtering, nothing selected yet.
+    #[must_use]
+    pub fn opening() -> Self {
+        Self {
+            typing: true,
+            ..Self::default()
+        }
+    }
+
+    /// The highlighted match, when there is one.
+    #[must_use]
+    pub fn selected(&self) -> Option<&HistoryMatch> {
+        self.matches.get(self.cursor)
+    }
 }
 
 /// The transcript pane.
@@ -162,8 +981,39 @@ pub struct Transcript {
 impl Transcript {
     /// Append a line.
     pub fn push(&mut self, turn: Turn) {
-        let _ = turn;
-        todo!("append and stick to the bottom unless the user has scrolled up")
+        self.turns.push(turn);
+        // New output pulls the view back to the bottom, like a shell.
+        self.scroll = 0;
+    }
+
+    /// True when a tool line is still spinning.
+    #[must_use]
+    pub fn has_running_tool(&self) -> bool {
+        self.turns
+            .iter()
+            .any(|t| matches!(t, Turn::Tool { done: false, .. }))
+    }
+
+    /// Mark the most recent spinner line as finished.
+    pub fn finish_tool(&mut self, ok: bool) {
+        for turn in self.turns.iter_mut().rev() {
+            if let Turn::Tool {
+                done, ok: tool_ok, ..
+            } = turn
+                && !*done
+            {
+                *done = true;
+                *tool_ok = ok;
+                return;
+            }
+        }
+    }
+
+    /// Drop the trailing "thinking…" line once the model produced something.
+    pub fn finish_thinking(&mut self) {
+        if matches!(self.turns.last(), Some(Turn::Thinking(_))) {
+            self.turns.pop();
+        }
     }
 }
 
@@ -191,7 +1041,13 @@ pub enum Turn {
         summary: String,
         /// False while it is still running (renders a spinner).
         done: bool,
+        /// False when the tool reported an error to the model.
+        ok: bool,
     },
+    /// The model is generating; replaced as soon as output arrives.
+    Thinking(String),
+    /// A startup / status line.
+    Info(String),
     /// An error line.
     Error(String),
     /// A policy refusal.
@@ -203,31 +1059,163 @@ pub enum Turn {
 pub struct TableState {
     /// The current result set.
     pub results: Option<ResultSet>,
-    /// Selected row index.
+    /// Selected row, as an index into [`TableState::visible_rows`].
     pub cursor: usize,
     /// First visible row.
     pub offset: usize,
-    /// Marked rows (`space`), by index.
+    /// Selected column.
+    pub col: usize,
+    /// Marked rows (`space`), by index into `results.rows`.
     pub marks: Vec<usize>,
     /// Client-side filter (`/`).
     pub filter: Option<String>,
+    /// True while `/` is being typed.
+    pub filtering: bool,
     /// Sort column and direction (`s`).
     pub sort: Option<(usize, SortDirection)>,
     /// Which request owns this result set, for lazy paging.
     pub request_id: RequestId,
+    /// True while a page request is outstanding, so scrolling does not stack them up.
+    pub paging: bool,
 }
 
 impl TableState {
+    /// Adopt a fresh result set.
+    pub fn load(&mut self, results: ResultSet, request_id: RequestId) {
+        self.results = Some(results);
+        self.request_id = request_id;
+        self.cursor = 0;
+        self.offset = 0;
+        self.col = 0;
+        self.marks.clear();
+        self.filter = None;
+        self.filtering = false;
+        self.sort = None;
+        self.paging = false;
+    }
+
     /// Row indices after filtering and sorting, which is what the widget draws.
     #[must_use]
     pub fn visible_rows(&self) -> Vec<usize> {
-        todo!("apply the filter, then the sort, returning indices into results.rows")
+        let Some(results) = &self.results else {
+            return Vec::new();
+        };
+        let needle = self
+            .filter
+            .as_deref()
+            .filter(|f| !f.is_empty())
+            .map(str::to_lowercase);
+
+        let mut indices: Vec<usize> = (0..results.rows.len())
+            .filter(|&i| match &needle {
+                Some(needle) => results.rows[i]
+                    .cells
+                    .iter()
+                    .any(|c| c.as_deref().unwrap_or("").to_lowercase().contains(needle)),
+                None => true,
+            })
+            .collect();
+
+        if let Some((col, direction)) = self.sort {
+            indices.sort_by(|&a, &b| {
+                let ordering = compare_cells(
+                    results.rows[a].get(col).unwrap_or(""),
+                    results.rows[b].get(col).unwrap_or(""),
+                );
+                match direction {
+                    SortDirection::Ascending => ordering,
+                    SortDirection::Descending => ordering.reverse(),
+                }
+            });
+        }
+        indices
+    }
+
+    /// The absolute row index under the cursor.
+    #[must_use]
+    pub fn current_row(&self) -> Option<usize> {
+        self.visible_rows().get(self.cursor).copied()
     }
 
     /// The marked rows as a selection to attach to the next prompt.
     #[must_use]
     pub fn selection(&self) -> Option<snorlax_core::SelectionContext> {
-        todo!("collect marked rows plus the column names")
+        let results = self.results.as_ref()?;
+        if self.marks.is_empty() {
+            return None;
+        }
+        let mut marks = self.marks.clone();
+        marks.sort_unstable();
+        Some(snorlax_core::SelectionContext {
+            columns: results.columns.iter().map(|c| c.name.clone()).collect(),
+            rows: marks
+                .iter()
+                .filter_map(|&i| results.rows.get(i).cloned())
+                .collect(),
+        })
+    }
+
+    /// How many rows the filter/sort currently expose.
+    #[must_use]
+    pub fn visible_len(&self) -> usize {
+        self.visible_rows().len()
+    }
+
+    /// Toggle the mark on the row under the cursor.
+    pub fn toggle_mark(&mut self) {
+        let Some(row) = self.current_row() else {
+            return;
+        };
+        match self.marks.iter().position(|&m| m == row) {
+            Some(at) => {
+                self.marks.remove(at);
+            }
+            None => self.marks.push(row),
+        }
+    }
+
+    /// Move the cursor by `delta` rows, clamped.
+    pub fn move_cursor(&mut self, delta: isize) {
+        let len = self.visible_len();
+        if len == 0 {
+            self.cursor = 0;
+            return;
+        }
+        let next = self.cursor as isize + delta;
+        self.cursor = next.clamp(0, len as isize - 1) as usize;
+    }
+
+    /// Cycle the sort on the selected column: none → ascending → descending → none.
+    pub fn cycle_sort(&mut self) {
+        self.sort = match self.sort {
+            Some((col, SortDirection::Ascending)) if col == self.col => {
+                Some((col, SortDirection::Descending))
+            }
+            Some((col, SortDirection::Descending)) if col == self.col => None,
+            _ => Some((self.col, SortDirection::Ascending)),
+        };
+    }
+
+    /// True when the cursor is close enough to the end of the buffer to want another page.
+    #[must_use]
+    pub fn wants_page(&self) -> bool {
+        match &self.results {
+            Some(results) => {
+                results.has_more
+                    && !self.paging
+                    && self.cursor + PAGE_LOOKAHEAD >= results.rows.len()
+            }
+            None => false,
+        }
+    }
+}
+
+/// Compare two rendered cells, numerically when both look like numbers.
+#[must_use]
+pub fn compare_cells(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+        _ => a.cmp(b),
     }
 }
 
@@ -242,11 +1230,249 @@ pub enum SortDirection {
 /// The prompt bar.
 #[derive(Debug, Default)]
 pub struct PromptState {
-    /// The editor. Crossterm key events are handed to it directly when the prompt has focus,
-    /// which is why the TUI keeps the raw event alongside the translated `KeyPress`.
+    /// The editor. Key presses are translated into `tui_textarea::Input` and handed here when the
+    /// prompt has focus and nothing modal consumed them first.
     pub input: tui_textarea::TextArea<'static>,
     /// Ghost text shown while a card is up and the bar is dimmed.
     pub ghost: Option<String>,
     /// True while a card or guard has the bar disabled.
     pub dimmed: bool,
+}
+
+impl PromptState {
+    /// The whole buffer as one string.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.input.lines().join("\n")
+    }
+
+    /// Empty the buffer.
+    pub fn clear(&mut self) {
+        self.input = tui_textarea::TextArea::default();
+    }
+
+    /// Replace the buffer (history `p`, refine).
+    pub fn set_text(&mut self, text: &str) {
+        self.input = tui_textarea::TextArea::new(text.lines().map(str::to_string).collect());
+        self.input.move_cursor(tui_textarea::CursorMove::End);
+    }
+
+    /// Dim the bar and show ghost text while a card owns the screen.
+    pub fn dim(&mut self, ghost: &str) {
+        self.dimmed = true;
+        self.ghost = Some(ghost.to_string());
+    }
+
+    /// Re-enable the bar.
+    pub fn undim(&mut self) {
+        self.dimmed = false;
+        self.ghost = None;
+    }
+
+    /// Hand a key press to the textarea.
+    pub fn feed(&mut self, key: snorlax_core::KeyPress) {
+        if let Some(input) = crate::keymap::to_input(key) {
+            self.input.input(input);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snorlax_core::{CliOverrides, ColumnMeta, ConfirmMode, Profile, Row, WritePolicy};
+
+    fn state() -> AppState {
+        let policy = SessionPolicy::from_profile("dev", &Profile::default(), &CliOverrides::default());
+        AppState::new(policy, "claude-sonnet-5".into())
+    }
+
+    fn results() -> ResultSet {
+        ResultSet {
+            columns: vec![ColumnMeta::new("id", "int4"), ColumnMeta::new("name", "text")],
+            rows: vec![
+                Row::new(vec![Some("2".into()), Some("beta".into())]),
+                Row::new(vec![Some("10".into()), Some("alpha".into())]),
+                Row::new(vec![Some("1".into()), None]),
+            ],
+            ..ResultSet::default()
+        }
+    }
+
+    #[test]
+    fn a_read_stops_at_the_confirm_card_in_confirm_mode() {
+        let mut state = state();
+        let commands = state.gate_proposal(QueryProposal::from_sql("select 1"));
+        assert!(commands.is_empty());
+        assert!(matches!(state.overlay, Overlay::Confirm(_)));
+        assert!(state.prompt.dimmed);
+    }
+
+    #[test]
+    fn a_read_auto_runs_in_auto_reads_mode() {
+        let mut state = state();
+        state.policy.confirm_mode = ConfirmMode::AutoReads;
+        let commands = state.gate_proposal(QueryProposal::from_sql("select 1"));
+        assert!(matches!(commands.as_slice(), [AppCommand::RunQuery { .. }]));
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn a_write_opens_the_guard_and_asks_for_preflight() {
+        let mut state = state();
+        let commands =
+            state.gate_proposal(QueryProposal::from_sql("update t set a = 1 where id = 2"));
+        assert!(matches!(
+            commands.as_slice(),
+            [AppCommand::PreflightWrite { .. }]
+        ));
+        assert!(matches!(state.overlay, Overlay::Guard(_)));
+    }
+
+    #[test]
+    fn a_dangerous_statement_is_refused_without_allow_danger() {
+        let mut state = state();
+        let commands = state.gate_proposal(QueryProposal::from_sql("delete from t"));
+        assert!(matches!(
+            commands.as_slice(),
+            [AppCommand::RecordHistory(_)]
+        ));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(matches!(state.transcript.turns.last(), Some(Turn::Refused(_))));
+    }
+
+    #[test]
+    fn writes_never_refuses_even_after_the_unlock_phrase() {
+        let mut state = state();
+        state.policy.writes = WritePolicy::Never;
+        state.gate_proposal(QueryProposal::from_sql("update t set a = 1 where id = 2"));
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn arming_requires_the_exact_unlock_phrase() {
+        let mut state = state();
+        state.gate_proposal(QueryProposal::from_sql("update t set a = 1 where id = 2"));
+        if let Overlay::Guard(card) = &mut state.overlay {
+            card.typed = "unlockk".into();
+        }
+        assert!(state.arm_write().is_empty());
+        if let Overlay::Guard(card) = &mut state.overlay {
+            card.typed = "unlock".into();
+        }
+        assert!(matches!(
+            state.arm_write().as_slice(),
+            [AppCommand::RunArmedWrite { .. }]
+        ));
+    }
+
+    #[test]
+    fn editing_sql_reclassifies_before_it_can_run() {
+        let mut state = state();
+        state.editor = Some(EditorTarget::Proposal(Box::new(QueryProposal::from_sql(
+            "select 1",
+        ))));
+        state.update(AppEvent::EditorClosed(Some(
+            "delete from users where id = 1".into(),
+        )));
+        assert!(matches!(state.overlay, Overlay::Guard(_)));
+    }
+
+    #[test]
+    fn partial_sql_decodes_an_unterminated_string() {
+        let buffer = r#"{"type":"query","sql":"select *\nfrom users where name = \"#;
+        assert_eq!(
+            partial_sql(buffer).as_deref(),
+            Some("select *\nfrom users where name = ")
+        );
+    }
+
+    #[test]
+    fn partial_sql_is_none_before_the_field_arrives() {
+        assert_eq!(partial_sql(r#"{"type":"que"#), None);
+    }
+
+    #[test]
+    fn partial_sql_stops_at_the_closing_quote() {
+        let buffer = r#"{"sql":"select 1","classification":"read"}"#;
+        assert_eq!(partial_sql(buffer).as_deref(), Some("select 1"));
+    }
+
+    #[test]
+    fn visible_rows_filter_then_sort() {
+        let mut table = TableState::default();
+        table.load(results(), RequestId(1));
+        table.col = 0;
+        table.cycle_sort();
+        assert_eq!(table.visible_rows(), vec![2, 0, 1]);
+
+        table.filter = Some("a".into());
+        // "alpha" and "beta" match; the NULL row does not.
+        assert_eq!(table.visible_rows(), vec![0, 1]);
+    }
+
+    #[test]
+    fn marks_survive_sorting_and_become_a_selection() {
+        let mut table = TableState::default();
+        table.load(results(), RequestId(1));
+        table.toggle_mark();
+        table.move_cursor(1);
+        table.toggle_mark();
+        let selection = table.selection().expect("two marks");
+        assert_eq!(selection.len(), 2);
+        assert_eq!(selection.columns, vec!["id", "name"]);
+    }
+
+    #[test]
+    fn stale_events_are_dropped() {
+        let mut state = state();
+        state.inflight = Some(RequestId(4));
+        assert!(state.is_stale(RequestId(3)));
+        let commands = state.update(AppEvent::QueryFailed {
+            request_id: RequestId(3),
+            message: "boom".into(),
+        });
+        assert!(commands.is_empty());
+        assert!(state.transcript.turns.is_empty());
+    }
+
+    #[test]
+    fn the_startup_sequence_chains_connect_to_schema_to_context() {
+        let mut state = state();
+        let commands = state.update(AppEvent::Connected(Box::new(ConnectionInfo {
+            user: "postgres".into(),
+            host: "localhost".into(),
+            port: 5432,
+            database: "appdb".into(),
+            tls: false,
+            server_version: Some("17.2".into()),
+            connect_ms: 4,
+        })));
+        assert!(matches!(
+            commands.as_slice(),
+            [AppCommand::RefreshSchema { .. }]
+        ));
+        let commands = state.update(AppEvent::SchemaSynced {
+            digest: Arc::new(SchemaDigest {
+                profile: "dev".into(),
+                database: "appdb".into(),
+                hash: snorlax_core::SchemaHash("abc".into()),
+                generated_at: 0,
+                tables: vec![],
+                enums: vec![],
+            }),
+            cache_hit: true,
+            stats: SchemaStats::default(),
+        });
+        assert!(matches!(
+            commands.as_slice(),
+            [AppCommand::RestoreContext { .. }]
+        ));
+        state.update(AppEvent::HistoryRestored {
+            entries: vec![],
+            sessions: 3,
+        });
+        assert!(state.startup_done);
+        assert_eq!(state.sessions, 3);
+    }
 }

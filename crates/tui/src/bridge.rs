@@ -1,13 +1,43 @@
 //! The async bridge.
 //!
 //! Owns the postgres connection, the LLM client and the history store, and is the only place that
-//! awaits anything. Consumes [`AppCommand`]s, emits [`AppEvent`]s. Crossterm's `EventStream` feeds
-//! the same event channel, so the Elm loop has exactly one input.
+//! awaits anything. Consumes [`AppCommand`]s, emits [`AppEvent`]s. Crossterm's `EventStream` is
+//! selected over alongside the event channel in [`run_loop`], so the Elm loop still has exactly
+//! one place where input arrives.
 
-use snorlax_core::{AppCommand, AppEvent};
-use tokio::sync::mpsc;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use futures::StreamExt;
+use snorlax_core::{
+    AppCommand, AppEvent, HistoryEntry, HistoryQuery, LlmConfig, ModelInfo, SessionPolicy,
+};
+use snorlax_db::Connection;
+use snorlax_llm::{LlmClient, TurnUpdate};
+use snorlax_store::HistoryStore;
+use tokio::sync::{RwLock, mpsc, oneshot};
 
 use crate::app::AppState;
+
+/// Everything the bridge needs to own, handed over once at startup.
+pub struct BridgeSetup {
+    /// LLM transport settings, for `/v1/models` and the fallback list.
+    pub llm_config: LlmConfig,
+    /// The configured client.
+    pub llm: LlmClient,
+    /// History store, shared with the `search_history` tool.
+    pub store: Arc<HistoryStore>,
+    /// Profile name; scopes history and names the digest cache file.
+    pub profile: String,
+    /// False for an ad-hoc DSN session, which has no profile to persist a model on.
+    pub persist_model: bool,
+    /// `~/.local/share/snorlax`, where the digest cache lives.
+    pub data_dir: PathBuf,
+    /// Effective session policy, kept in sync so prompts state what may be proposed.
+    pub policy: SessionPolicy,
+}
 
 /// Handles for the running loop.
 pub struct Bridge {
@@ -15,29 +45,606 @@ pub struct Bridge {
     pub events: mpsc::UnboundedSender<AppEvent>,
     /// Receive side drained by the main loop.
     pub inbox: mpsc::UnboundedReceiver<AppEvent>,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    events: mpsc::UnboundedSender<AppEvent>,
+    conn: RwLock<Option<Arc<Connection>>>,
+    llm: RwLock<LlmClient>,
+    llm_config: LlmConfig,
+    store: Arc<HistoryStore>,
+    profile: String,
+    persist_model: bool,
+    data_dir: PathBuf,
+    policy: RwLock<SessionPolicy>,
+    digest_text: RwLock<Option<String>>,
+    recent: RwLock<Vec<HistoryEntry>>,
+    last_sql: RwLock<Option<String>>,
+    cancel: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl Shared {
+    /// The live connection, or an error string ready for the transcript.
+    async fn connection(&self) -> Result<Arc<Connection>, String> {
+        match self.conn.read().await.as_ref() {
+            Some(conn) if conn.is_alive() => Ok(Arc::clone(conn)),
+            Some(_) => Err("connection lost — restart snorlax".to_string()),
+            None => Err("not connected yet".to_string()),
+        }
+    }
+
+    fn send(&self, event: AppEvent) {
+        // The receiver only goes away when the app is already shutting down.
+        let _ = self.events.send(event);
+    }
 }
 
 impl Bridge {
-    /// Wire up the channels and spawn the crossterm reader.
+    /// Wire up the channels. Worker tasks are spawned per command in [`Bridge::dispatch`].
     #[must_use]
-    pub fn new() -> Self {
-        todo!("create the channel and spawn the EventStream task")
+    pub fn new(setup: BridgeSetup) -> Self {
+        let (events, inbox) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            events: events.clone(),
+            conn: RwLock::new(None),
+            llm: RwLock::new(setup.llm),
+            llm_config: setup.llm_config,
+            store: setup.store,
+            profile: setup.profile,
+            persist_model: setup.persist_model,
+            data_dir: setup.data_dir,
+            policy: RwLock::new(setup.policy),
+            digest_text: RwLock::new(None),
+            recent: RwLock::new(Vec::new()),
+            last_sql: RwLock::new(None),
+            cancel: Mutex::new(None),
+        });
+        Self {
+            events,
+            inbox,
+            shared,
+        }
+    }
+
+    /// Keep the worker-side copy of the policy in step with `shift+tab` / `/mode`.
+    pub fn sync_policy(&self, policy: &SessionPolicy) {
+        let shared = Arc::clone(&self.shared);
+        let policy = policy.clone();
+        tokio::spawn(async move {
+            *shared.policy.write().await = policy;
+        });
     }
 
     /// Perform one command, spawning a task when it is long-running.
     pub fn dispatch(&self, command: AppCommand) {
-        let _ = command;
-        todo!("match the command onto db/llm/store calls, sending AppEvents back")
+        let shared = Arc::clone(&self.shared);
+        match command {
+            AppCommand::Connect { dsn } => {
+                tokio::spawn(async move {
+                    match Connection::connect(&dsn).await {
+                        Ok(conn) => {
+                            let info = conn.info().clone();
+                            *shared.conn.write().await = Some(Arc::new(conn));
+                            shared.send(AppEvent::Connected(Box::new(info)));
+                        }
+                        Err(err) => shared.send(AppEvent::ConnectFailed(err.to_string())),
+                    }
+                });
+            }
+            AppCommand::RefreshSchema { force } => {
+                tokio::spawn(async move { refresh_schema(&shared, force).await });
+            }
+            AppCommand::RestoreContext { limit } => {
+                tokio::spawn(async move { restore_context(&shared, limit).await });
+            }
+            AppCommand::SubmitPrompt(request) => {
+                tokio::spawn(async move { submit_prompt(&shared, *request).await });
+            }
+            AppCommand::CancelLlm(_) => {
+                let cancel = shared
+                    .cancel
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(cancel) = cancel {
+                    let _ = cancel.send(());
+                }
+            }
+            AppCommand::RunQuery {
+                request_id,
+                sql,
+                classification,
+                timeout_ms,
+            } => {
+                tokio::spawn(async move {
+                    let conn = match shared.connection().await {
+                        Ok(conn) => conn,
+                        Err(message) => {
+                            shared.send(AppEvent::QueryFailed {
+                                request_id,
+                                message,
+                            });
+                            return;
+                        }
+                    };
+                    shared.send(AppEvent::QueryStarted {
+                        request_id,
+                        sql: sql.clone(),
+                        classification,
+                    });
+                    *shared.last_sql.write().await = Some(sql.clone());
+
+                    let max_rows = shared.policy.read().await.max_rows;
+                    match snorlax_db::exec::run_statement(
+                        &conn,
+                        &sql,
+                        classification,
+                        Duration::from_millis(timeout_ms),
+                        max_rows,
+                    )
+                    .await
+                    {
+                        Ok(result) => shared.send(AppEvent::QueryFinished {
+                            request_id,
+                            result: Box::new(result),
+                        }),
+                        Err(err) => shared.send(AppEvent::QueryFailed {
+                            request_id,
+                            message: err.to_string(),
+                        }),
+                    }
+                });
+            }
+            AppCommand::FetchMoreRows {
+                request_id,
+                offset,
+                limit,
+            } => {
+                tokio::spawn(async move {
+                    let (Ok(conn), Some(sql)) = (
+                        shared.connection().await,
+                        shared.last_sql.read().await.clone(),
+                    ) else {
+                        return;
+                    };
+                    match snorlax_db::exec::fetch_more(&conn, &sql, offset, limit).await {
+                        Ok((rows, has_more)) => shared.send(AppEvent::QueryPage {
+                            request_id,
+                            rows,
+                            has_more,
+                        }),
+                        Err(err) => shared.send(AppEvent::Error(err.to_string())),
+                    }
+                });
+            }
+            AppCommand::PreflightWrite {
+                request_id,
+                sql,
+                inverse_sql,
+                expected_rowcount,
+            } => {
+                tokio::spawn(async move {
+                    let conn = match shared.connection().await {
+                        Ok(conn) => conn,
+                        Err(message) => {
+                            shared.send(AppEvent::Error(message));
+                            return;
+                        }
+                    };
+                    match snorlax_db::write::preflight(
+                        &conn,
+                        &sql,
+                        inverse_sql.as_deref(),
+                        expected_rowcount,
+                    )
+                    .await
+                    {
+                        Ok(preflight) => shared.send(AppEvent::WritePreflightReady {
+                            request_id,
+                            preflight: Box::new(preflight),
+                        }),
+                        Err(err) => shared.send(AppEvent::Error(format!(
+                            "pre-flight failed: {err} — no unlock will be offered"
+                        ))),
+                    }
+                });
+            }
+            AppCommand::RunArmedWrite {
+                request_id,
+                request,
+            } => {
+                tokio::spawn(async move {
+                    let conn = match shared.connection().await {
+                        Ok(conn) => conn,
+                        Err(message) => {
+                            shared.send(AppEvent::QueryFailed {
+                                request_id,
+                                message,
+                            });
+                            return;
+                        }
+                    };
+                    match snorlax_db::write::run_armed(&conn, &request).await {
+                        Ok(outcome) => shared.send(AppEvent::WriteFinished {
+                            request_id,
+                            outcome,
+                        }),
+                        Err(err) => shared.send(AppEvent::QueryFailed {
+                            request_id,
+                            message: err.to_string(),
+                        }),
+                    }
+                });
+            }
+            AppCommand::ListModels => {
+                tokio::spawn(async move {
+                    let models = match snorlax_llm::models::list_models(&shared.llm_config).await {
+                        Ok(models) if !models.is_empty() => models,
+                        // The endpoint may not implement the route at all; that is not an error.
+                        _ => {
+                            let mut fallback =
+                                snorlax_llm::models::fallback_models(&shared.llm_config);
+                            let current = shared.llm.read().await.model().to_string();
+                            if !fallback.iter().any(|m| m.id == current) {
+                                fallback.insert(0, ModelInfo::new(current));
+                            }
+                            fallback
+                        }
+                    };
+                    shared.send(AppEvent::ModelsListed(models));
+                });
+            }
+            AppCommand::SetModel(model) => {
+                tokio::spawn(async move {
+                    shared.llm.write().await.set_model(model.clone());
+                    if shared.persist_model {
+                        let profile = shared.profile.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            snorlax_store::config::set_profile_model(&profile, &model)
+                        })
+                        .await;
+                        if let Ok(Err(err)) = result {
+                            shared.send(AppEvent::Error(format!(
+                                "could not persist the model choice: {err}"
+                            )));
+                        }
+                    }
+                });
+            }
+            AppCommand::RecordHistory(entry) => {
+                tokio::spawn(async move {
+                    let store = Arc::clone(&shared.store);
+                    let to_write = (*entry).clone();
+                    let written =
+                        tokio::task::spawn_blocking(move || store.record(&to_write)).await;
+                    match written {
+                        Ok(Ok(id)) => {
+                            // Keep the in-memory context in step so the next turn sees this turn.
+                            let mut recent = shared.recent.write().await;
+                            recent.insert(
+                                0,
+                                HistoryEntry {
+                                    id,
+                                    profile: entry.profile.clone(),
+                                    session_id: entry.session_id.clone(),
+                                    created_at: entry.created_at,
+                                    prompt: entry.prompt.clone(),
+                                    sql: entry.sql.clone(),
+                                    classification: entry.classification,
+                                    outcome: entry.outcome.clone(),
+                                },
+                            );
+                            recent.truncate(crate::app::CONTEXT_HISTORY_LIMIT);
+                        }
+                        Ok(Err(err)) => {
+                            shared.send(AppEvent::Error(format!("history write failed: {err}")));
+                        }
+                        Err(err) => {
+                            shared.send(AppEvent::Error(format!("history task failed: {err}")));
+                        }
+                    }
+                });
+            }
+            AppCommand::SearchHistory(query) => {
+                tokio::spawn(async move { search_history(&shared, query).await });
+            }
+            AppCommand::DeleteHistory(id) => {
+                tokio::spawn(async move {
+                    let store = Arc::clone(&shared.store);
+                    let deleted = tokio::task::spawn_blocking(move || store.delete(id)).await;
+                    if let Ok(Err(err)) = deleted {
+                        shared.send(AppEvent::Error(format!("history delete failed: {err}")));
+                    }
+                });
+            }
+            // Handled by `run_loop`, which owns the terminal.
+            AppCommand::OpenEditor(_) => {}
+            AppCommand::CopyToClipboard(text) => copy_to_clipboard(&text),
+            AppCommand::Quit => shared.send(AppEvent::Quit),
+        }
     }
 }
 
+/// Introspect and (re)build the digest, honouring the hash cache unless `force`.
+async fn refresh_schema(shared: &Arc<Shared>, force: bool) {
+    let conn = match shared.connection().await {
+        Ok(conn) => conn,
+        Err(message) => {
+            shared.send(AppEvent::SchemaSyncFailed(message));
+            return;
+        }
+    };
+    shared.send(AppEvent::SchemaSyncStarted);
+
+    let hash = match snorlax_db::introspect::catalog_hash(&conn).await {
+        Ok(hash) => hash,
+        Err(err) => {
+            shared.send(AppEvent::SchemaSyncFailed(err.to_string()));
+            return;
+        }
+    };
+
+    let cached = if force {
+        let _ = snorlax_db::cache::invalidate(&shared.data_dir, &shared.profile);
+        None
+    } else {
+        snorlax_db::cache::load(&shared.data_dir, &shared.profile, &hash)
+    };
+
+    let (digest, cache_hit) = match cached {
+        Some(digest) => (digest, true),
+        None => {
+            let catalog = match snorlax_db::introspect::load_catalog(&conn).await {
+                Ok(catalog) => catalog,
+                Err(err) => {
+                    shared.send(AppEvent::SchemaSyncFailed(err.to_string()));
+                    return;
+                }
+            };
+            let digest = snorlax_db::digest::build_digest(&shared.profile, hash, &catalog);
+            if let Err(err) = snorlax_db::cache::store(&shared.data_dir, &digest) {
+                // A cache write failure only costs a rebuild next launch.
+                shared.send(AppEvent::Error(format!("schema cache not written: {err}")));
+            }
+            (digest, false)
+        }
+    };
+
+    *shared.digest_text.write().await = Some(snorlax_db::digest::render_digest(&digest));
+    let stats = digest.stats();
+    shared.send(AppEvent::SchemaSynced {
+        digest: Arc::new(digest),
+        cache_hit,
+        stats,
+    });
+}
+
+/// Load recent history for this profile into both the transcript and the prompt context.
+async fn restore_context(shared: &Arc<Shared>, limit: usize) {
+    let store = Arc::clone(&shared.store);
+    let profile = shared.profile.clone();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let entries = store.recent(&profile, limit)?;
+        let sessions = store.session_count(&profile)?;
+        Ok::<_, snorlax_store::StoreError>((entries, sessions))
+    })
+    .await;
+
+    match loaded {
+        Ok(Ok((entries, sessions))) => {
+            *shared.recent.write().await = entries.clone();
+            shared.send(AppEvent::HistoryRestored { entries, sessions });
+        }
+        Ok(Err(err)) => {
+            shared.send(AppEvent::Error(format!("history unavailable: {err}")));
+            shared.send(AppEvent::HistoryRestored {
+                entries: Vec::new(),
+                sessions: 0,
+            });
+        }
+        Err(err) => {
+            shared.send(AppEvent::Error(format!("history task failed: {err}")));
+            shared.send(AppEvent::HistoryRestored {
+                entries: Vec::new(),
+                sessions: 0,
+            });
+        }
+    }
+}
+
+/// Run one prompt turn: build the context, start the tool loop, relay its updates.
+async fn submit_prompt(shared: &Arc<Shared>, request: snorlax_core::PromptRequest) {
+    let request_id = request.request_id;
+    let conn = match shared.connection().await {
+        Ok(conn) => conn,
+        Err(message) => {
+            shared.send(AppEvent::LlmFailed {
+                request_id,
+                message,
+            });
+            return;
+        }
+    };
+
+    let context = snorlax_llm::prompt::PromptContext {
+        prompt: request.prompt,
+        schema_digest: shared.digest_text.read().await.clone(),
+        recent_history: shared.recent.read().await.clone(),
+        current_results: request.result_context.map(|r| *r),
+        selection: request.selection,
+        policy: shared.policy.read().await.clone(),
+    };
+    let tools = crate::wiring::tool_context(
+        conn,
+        Arc::clone(&shared.store),
+        shared.profile.clone(),
+    );
+
+    let client = shared.llm.read().await.clone();
+    let mut turn = match client.start_turn(context, tools).await {
+        Ok(turn) => turn,
+        Err(err) => {
+            shared.send(AppEvent::LlmFailed {
+                request_id,
+                message: err.to_string(),
+            });
+            return;
+        }
+    };
+
+    let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    *shared.cancel.lock().unwrap_or_else(PoisonError::into_inner) = Some(cancel_tx);
+    shared.send(AppEvent::LlmStarted(request_id));
+
+    let mut cancelled = false;
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                cancelled = true;
+                break;
+            }
+            update = turn.updates.recv() => {
+                let Some(update) = update else { break };
+                match update {
+                    TurnUpdate::Delta(text) => {
+                        shared.send(AppEvent::LlmDelta { request_id, text });
+                    }
+                    TurnUpdate::ToolCall(call) => {
+                        shared.send(AppEvent::LlmToolCall { request_id, call });
+                    }
+                    TurnUpdate::ToolResult { tool, ok } => {
+                        shared.send(AppEvent::LlmToolResult { request_id, tool, ok });
+                    }
+                    TurnUpdate::Plan(plan) => {
+                        shared.send(AppEvent::LlmPlanReady { request_id, plan });
+                        break;
+                    }
+                    TurnUpdate::Failed(message) => {
+                        shared.send(AppEvent::LlmFailed { request_id, message });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if cancelled {
+        turn.cancel();
+    }
+    *shared.cancel.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// Fill the `ctrl+r` overlay: fetch candidates, then rank them so the match indices survive.
+async fn search_history(shared: &Arc<Shared>, query: HistoryQuery) {
+    let store = Arc::clone(&shared.store);
+    let limit = query.limit;
+    let needle = query.text.clone().unwrap_or_default();
+    let candidates = HistoryQuery {
+        text: None,
+        limit: crate::wiring::search_candidates(),
+        ..query
+    };
+
+    let found = tokio::task::spawn_blocking(move || store.query(&candidates)).await;
+    match found {
+        Ok(Ok(entries)) => {
+            let matches = if needle.is_empty() {
+                entries
+                    .into_iter()
+                    .take(limit)
+                    .map(|entry| snorlax_core::HistoryMatch {
+                        entry,
+                        score: 0,
+                        indices: Vec::new(),
+                    })
+                    .collect()
+            } else {
+                crate::wiring::rank_history(entries, &needle, limit)
+            };
+            shared.send(AppEvent::HistorySearchResults(matches));
+        }
+        Ok(Err(err)) => shared.send(AppEvent::Error(format!("history search failed: {err}"))),
+        Err(err) => shared.send(AppEvent::Error(format!("history task failed: {err}"))),
+    }
+}
+
+/// Copy through OSC 52, which works over ssh and needs no clipboard crate.
+fn copy_to_clipboard(text: &str) {
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
+    let _ = out.flush();
+}
+
+/// Minimal standard base64 (no line wrapping), for the OSC 52 payload.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        let indices = [n >> 18 & 63, n >> 12 & 63, n >> 6 & 63, n & 63];
+        for (i, index) in indices.iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(ALPHABET[*index as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// Translate a crossterm event into an [`AppEvent`].
-///
-/// Returns the raw key alongside it when the prompt bar may need to consume it directly.
 #[must_use]
 pub fn translate(event: crossterm::event::Event) -> Option<AppEvent> {
-    let _ = event;
-    todo!("map KeyEvent -> snorlax_core::KeyPress, Resize, Paste")
+    use crossterm::event::{Event, KeyEventKind};
+    use snorlax_core::{KeyCode, KeyMods, KeyPress};
+
+    match event {
+        Event::Key(key) => {
+            // Windows reports both press and release; only presses move the state machine.
+            if key.kind == KeyEventKind::Release {
+                return None;
+            }
+            let mods = KeyMods {
+                ctrl: key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL),
+                alt: key.modifiers.contains(crossterm::event::KeyModifiers::ALT),
+                shift: key.modifiers.contains(crossterm::event::KeyModifiers::SHIFT),
+            };
+            let code = match key.code {
+                crossterm::event::KeyCode::Char(c) => KeyCode::Char(c),
+                crossterm::event::KeyCode::Enter => KeyCode::Enter,
+                crossterm::event::KeyCode::Esc => KeyCode::Esc,
+                crossterm::event::KeyCode::Tab => KeyCode::Tab,
+                crossterm::event::KeyCode::BackTab => KeyCode::BackTab,
+                crossterm::event::KeyCode::Backspace => KeyCode::Backspace,
+                crossterm::event::KeyCode::Delete => KeyCode::Delete,
+                crossterm::event::KeyCode::Insert => KeyCode::Insert,
+                crossterm::event::KeyCode::Left => KeyCode::Left,
+                crossterm::event::KeyCode::Right => KeyCode::Right,
+                crossterm::event::KeyCode::Up => KeyCode::Up,
+                crossterm::event::KeyCode::Down => KeyCode::Down,
+                crossterm::event::KeyCode::Home => KeyCode::Home,
+                crossterm::event::KeyCode::End => KeyCode::End,
+                crossterm::event::KeyCode::PageUp => KeyCode::PageUp,
+                crossterm::event::KeyCode::PageDown => KeyCode::PageDown,
+                crossterm::event::KeyCode::F(n) => KeyCode::F(n),
+                _ => KeyCode::Unknown,
+            };
+            Some(AppEvent::Key(KeyPress { code, mods }))
+        }
+        Event::Paste(text) => Some(AppEvent::Paste(text)),
+        Event::Resize(width, height) => Some(AppEvent::Resize { width, height }),
+        Event::FocusGained | Event::FocusLost | Event::Mouse(_) => None,
+    }
 }
 
 /// The main loop: drain events, `update`, dispatch commands, redraw.
@@ -46,6 +653,126 @@ pub async fn run_loop(
     state: &mut AppState,
     bridge: &mut Bridge,
 ) -> std::io::Result<()> {
-    let _ = (terminal, state, bridge);
-    todo!("select over the inbox and the tick timer; redraw when state changed")
+    let mut input = crossterm::event::EventStream::new();
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        terminal.draw(|frame| crate::ui::draw(frame, state))?;
+
+        let event = tokio::select! {
+            Some(event) = bridge.inbox.recv() => event,
+            Some(Ok(event)) = input.next() => {
+                match translate(event) {
+                    Some(event) => event,
+                    None => continue,
+                }
+            }
+            _ = ticker.tick() => AppEvent::Tick,
+        };
+
+        let mut queue = vec![event];
+        // Drain whatever else already arrived so a burst of stream deltas costs one redraw.
+        while let Ok(event) = bridge.inbox.try_recv() {
+            queue.push(event);
+        }
+
+        for event in queue {
+            for command in state.update(event) {
+                match command {
+                    AppCommand::OpenEditor(sql) => {
+                        // The editor needs the terminal and stdin to itself.
+                        drop(input);
+                        let edited = edit_in_editor(terminal, &sql);
+                        input = crossterm::event::EventStream::new();
+                        terminal.clear()?;
+                        let event = match edited {
+                            Ok(edited) => AppEvent::EditorClosed(edited),
+                            Err(err) => AppEvent::Error(format!("$EDITOR failed: {err}")),
+                        };
+                        for command in state.update(event) {
+                            bridge.dispatch(command);
+                        }
+                    }
+                    other => bridge.dispatch(other),
+                }
+            }
+            bridge.sync_policy(&state.policy);
+            if state.should_quit {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Suspend the TUI, open `$EDITOR` on `sql`, and come back with whatever was saved.
+///
+/// Returns `Ok(None)` when the editor exited non-zero or the buffer came back empty, which the
+/// state machine treats as "aborted, keep the original".
+fn edit_in_editor(
+    terminal: &mut ratatui::DefaultTerminal,
+    sql: &str,
+) -> std::io::Result<Option<String>> {
+    ratatui::restore();
+
+    let result = (|| -> std::io::Result<Option<String>> {
+        let path = std::env::temp_dir().join(format!(
+            "snorlax-{}-{}.sql",
+            std::process::id(),
+            crate::app::now_ms()
+        ));
+        std::fs::write(&path, sql)?;
+
+        let editor = std::env::var("SNORLAX_EDITOR")
+            .or_else(|_| std::env::var("VISUAL"))
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| "vi".to_string());
+        // `EDITOR` may carry flags ("code --wait"), so split it rather than exec'ing it whole.
+        let mut parts = editor.split_whitespace();
+        let program = parts.next().unwrap_or("vi");
+        let status = std::process::Command::new(program)
+            .args(parts)
+            .arg(&path)
+            .status();
+
+        let edited = std::fs::read_to_string(&path).ok();
+        let _ = std::fs::remove_file(&path);
+
+        Ok(match status {
+            Ok(status) if status.success() => edited.filter(|text| !text.trim().is_empty()),
+            _ => None,
+        })
+    })();
+
+    *terminal = ratatui::try_init()?;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_the_reference_vectors() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn key_events_translate_into_the_core_model() {
+        use crossterm::event::{Event, KeyCode as CtCode, KeyEvent, KeyModifiers};
+        let event = Event::Key(KeyEvent::new(CtCode::Char('r'), KeyModifiers::CONTROL));
+        let Some(AppEvent::Key(key)) = translate(event) else {
+            panic!("expected a key event");
+        };
+        assert_eq!(key, snorlax_core::KeyPress::ctrl(snorlax_core::KeyCode::Char('r')));
+    }
+
+    #[test]
+    fn mouse_and_focus_events_are_ignored() {
+        assert!(translate(crossterm::event::Event::FocusGained).is_none());
+    }
 }

@@ -180,6 +180,12 @@ pub enum AppCommand {
         /// Ignore a matching catalog hash.
         force: bool,
     },
+    /// Load recent history for this profile into the LLM context, answering with
+    /// [`AppEvent::HistoryRestored`]. Issued once during startup, after the schema sync.
+    RestoreContext {
+        /// How many entries to carry in the prompt context.
+        limit: usize,
+    },
     /// Send a prompt to the model and run the tool loop.
     SubmitPrompt(Box<PromptRequest>),
     /// Abandon an in-flight turn.
