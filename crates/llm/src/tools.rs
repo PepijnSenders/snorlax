@@ -6,19 +6,23 @@ use snorlax_core::{ToolCall, ToolContext, ToolResponse};
 use crate::error::LlmError;
 
 /// Render [`snorlax_core::TOOL_SPECS`] as the request body's `tools` array.
+///
+/// Each spec's `input_schema` is a `&'static str` literal, so malformed JSON here is a bug in
+/// `core`, not something a caller can trigger at runtime. A unit test below asserts every entry
+/// parses; if one somehow doesn't, that entry is dropped rather than panicking the request path
+/// (see `no unwrap/expect outside tests`).
 #[must_use]
 pub fn tools_array() -> serde_json::Value {
     serde_json::Value::Array(
         snorlax_core::TOOL_SPECS
             .iter()
-            .map(|spec| {
-                let schema: serde_json::Value = serde_json::from_str(spec.input_schema)
-                    .expect("TOOL_SPECS input_schema is a literal, always valid JSON");
-                serde_json::json!({
+            .filter_map(|spec| {
+                let schema: serde_json::Value = serde_json::from_str(spec.input_schema).ok()?;
+                Some(serde_json::json!({
                     "name": spec.name,
                     "description": spec.description,
                     "input_schema": schema,
-                })
+                }))
             })
             .collect(),
     )
