@@ -1,0 +1,32 @@
+[package]
+name = "snorlax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "An agentic Postgres TUI"
+default-run = "snorlax"
+
+[[bin]]
+name = "snorlax"
+path = "src/main.rs"
+
+[dependencies]
+snorlax-core = { workspace = true }
+snorlax-db = { workspace = true }
+snorlax-llm = { workspace = true }
+snorlax-store = { workspace = true }
+
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+tui-textarea = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -1,0 +1,7 @@
+/target/
+**/*.rs.bk
+*.pdb
+
+# local scratch
+.env
+.DS_Store
