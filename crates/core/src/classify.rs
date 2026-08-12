@@ -14,12 +14,17 @@
 //!    (it can flip `default_transaction_read_only`), explicit transaction control (it can escape
 //!    the armed-write transaction), `GRANT`/`REVOKE`, `COPY` (server-side file and program
 //!    access), and every statement kind we do not explicitly recognise.
+//! 5. **A statement is more than its verb.** A `SELECT` whose projection calls `set_config()` is
+//!    a `SET` in disguise, and one that calls `dblink()` opens a second session the read-only
+//!    guard does not cover. Every statement's rendered AST is scanned for calls to the functions
+//!    that can reach around layer 1 — see [`UNSAFE_FUNCTIONS`].
 
 use sqlparser::ast::{
-    Statement, {AlterTableOperation, Query, SetExpr},
+    Statement, {AlterTableOperation, Query, SetExpr, UtilityOption},
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +101,10 @@ pub enum DangerReason {
     PrivilegeChange,
     /// `COPY` — server-side file or program access.
     ServerSideIo,
+    /// A call to a function that can reach around the read-only session guard.
+    UnsafeFunction(String),
+    /// The input parsed but could not be tokenised for the function scan.
+    ScanFailure(String),
     /// A statement kind the classifier does not explicitly recognise.
     UnrecognisedStatement(String),
 }
@@ -120,6 +129,12 @@ impl DangerReason {
             DangerReason::PrivilegeChange => "changes privileges".into(),
             DangerReason::ServerSideIo => {
                 "COPY reads or writes files on the database server".into()
+            }
+            DangerReason::UnsafeFunction(name) => {
+                format!("calls {name}(), which can reach around the read-only session guard")
+            }
+            DangerReason::ScanFailure(e) => {
+                format!("could not be tokenised for the function scan: {e}")
             }
             DangerReason::UnrecognisedStatement(s) => {
                 format!("unrecognised statement kind ({s}); treated as dangerous")
@@ -208,10 +223,15 @@ pub fn classify_report(sql: &str) -> ClassificationReport {
     let mut overall = Classification::Read;
     for statement in &statements {
         let mut reasons = Vec::new();
-        let classification = classify_statement(statement, &mut reasons);
+        let mut classification = classify_statement(statement, &mut reasons);
+        // The statement's verb is only half the story: scan the whole rendered statement for
+        // calls to functions that can defeat an outer layer, wherever they sit (projection,
+        // `WHERE`, `FROM`, a default expression, ...).
+        let rendered = statement.to_string();
+        classification = classification.max(scan_functions(&rendered, &mut reasons));
         overall = overall.max(classification);
         classified.push(StatementClassification {
-            sql: statement.to_string(),
+            sql: rendered,
             classification,
             reasons,
         });
@@ -240,9 +260,12 @@ fn classify_statement(statement: &Statement, reasons: &mut Vec<DangerReason>) ->
 
         // EXPLAIN does not execute — unless it is EXPLAIN ANALYZE, which does.
         Statement::Explain {
-            analyze, statement, ..
+            analyze,
+            statement,
+            options,
+            ..
         } => {
-            if *analyze {
+            if *analyze || options.as_deref().is_some_and(explains_by_running) {
                 classify_statement(statement, reasons)
             } else {
                 Classification::Read
@@ -429,6 +452,126 @@ fn first_word(sql: &str) -> String {
     sql.split_whitespace().next().unwrap_or("?").to_uppercase()
 }
 
+/// True when these `EXPLAIN` options mean the inner statement actually runs.
+///
+/// `sqlparser` only sets the `analyze` flag for the bare-keyword `EXPLAIN ANALYZE` form; the
+/// parenthesised `EXPLAIN (ANALYZE)` / `EXPLAIN (FORMAT JSON, ANALYSE)` forms — which Postgres
+/// accepts, `ANALYSE` included — land here instead. An explicit `ANALYZE false` turns it back off;
+/// anything else we cannot read as "off" is treated as on.
+fn explains_by_running(options: &[UtilityOption]) -> bool {
+    options.iter().any(|option| {
+        let name = option.name.value.to_ascii_uppercase();
+        if name != "ANALYZE" && name != "ANALYSE" {
+            return false;
+        }
+        match &option.arg {
+            None => true,
+            Some(arg) => !matches!(
+                arg.to_string()
+                    .trim_matches('\'')
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "false" | "off" | "0" | "no"
+            ),
+        }
+    })
+}
+
+/// Functions that can reach around layer 1 from inside an ordinary-looking statement.
+///
+/// Postgres's own `default_transaction_read_only` already refuses every heap write, so this is
+/// deliberately *not* an attempt to enumerate "pure" functions (there are thousands, plus whatever
+/// the database defines locally, and refusing all of them would make the app useless). It is the
+/// enumeration of the known gaps in that guarantee: things that change session state, open a
+/// second session the guard does not cover, touch the server's filesystem, advance a sequence, or
+/// administer the server — none of which a read-only transaction stops.
+const UNSAFE_FUNCTIONS: &[&str] = &[
+    // session state — the function-call spelling of `SET`, including the read-only guard itself
+    "set_config",
+    // a second, independent session that `default_transaction_read_only` does not cover
+    "dblink_connect_u",
+    // large objects: server-side file read/write
+    "loread",
+    "lowrite",
+    // server filesystem
+    "pg_read_file",
+    "pg_read_binary_file",
+    "pg_stat_file",
+    "pg_logdir_ls",
+    // sequences advance even inside a read-only transaction
+    "nextval",
+    "setval",
+    // server administration
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+    "pg_reload_conf",
+    "pg_rotate_logfile",
+    "pg_promote",
+    "pg_switch_wal",
+    "pg_create_restore_point",
+    "pg_drop_replication_slot",
+    "pg_create_physical_replication_slot",
+    "pg_create_logical_replication_slot",
+    "pg_replication_slot_advance",
+    "pg_logical_emit_message",
+];
+
+/// Prefixes covering whole families of [`UNSAFE_FUNCTIONS`] (`dblink_exec`, `lo_import`,
+/// `pg_ls_dir`, `pg_file_write`, `pg_advisory_lock`, ...).
+const UNSAFE_FUNCTION_PREFIXES: &[&str] = &[
+    "dblink",
+    "lo_",
+    "pg_ls_",
+    "pg_file_",
+    "pg_advisory",
+    "pg_try_advisory",
+];
+
+fn is_unsafe_function(name: &str) -> bool {
+    UNSAFE_FUNCTIONS.contains(&name)
+        || UNSAFE_FUNCTION_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+/// Scan a rendered statement for calls to [`UNSAFE_FUNCTIONS`].
+///
+/// Works over the token stream of the statement's *own* `Display` output — so comments and
+/// whitespace tricks are already gone, and a call is caught wherever it sits syntactically, which
+/// matching on `Expr` variants one position at a time would not guarantee. A call is a word
+/// immediately followed by `(`; for a qualified name (`pg_catalog.set_config(…)`) that word is the
+/// function name, which is exactly what we want to test.
+fn scan_functions(sql: &str, reasons: &mut Vec<DangerReason>) -> Classification {
+    let tokens = match Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() {
+        Ok(tokens) => tokens,
+        Err(err) => {
+            reasons.push(DangerReason::ScanFailure(err.to_string()));
+            return Classification::Dangerous;
+        }
+    };
+
+    let mut class = Classification::Read;
+    let mut pending: Option<String> = None;
+    for token in tokens {
+        match token {
+            // Whitespace (and comments, which tokenise as whitespace) may sit between the name
+            // and its `(`; Postgres allows that, so it must not break the pairing.
+            Token::Whitespace(_) => {}
+            Token::Word(word) => pending = Some(word.value.to_lowercase()),
+            Token::LParen => {
+                if let Some(name) = pending.take()
+                    && is_unsafe_function(&name)
+                {
+                    reasons.push(DangerReason::UnsafeFunction(name));
+                    class = Classification::Dangerous;
+                }
+            }
+            _ => pending = None,
+        }
+    }
+    class
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,6 +632,90 @@ mod tests {
             "EXPLAIN ANALYZE SELECT * FROM commits",
             Classification::Read,
         );
+    }
+
+    #[test]
+    fn explain_analyze_is_caught_in_every_spelling_postgres_accepts() {
+        // `sqlparser` only sets its `analyze` flag for the bare-keyword form; the parenthesised
+        // option list (and the British spelling) must be read out of the options.
+        for sql in [
+            "EXPLAIN (ANALYZE) DELETE FROM commits",
+            "EXPLAIN (ANALYZE, VERBOSE) UPDATE commits SET a = 1",
+            "EXPLAIN (FORMAT JSON, ANALYZE) DELETE FROM commits",
+            "EXPLAIN (ANALYZE true) DELETE FROM commits",
+            "EXPLAIN (ANALYSE) DELETE FROM commits",
+            "explain (analyse) delete from commits",
+        ] {
+            assert_class(sql, Classification::Dangerous);
+        }
+        // ...and an explicitly disabled ANALYZE really does not run anything.
+        assert_class(
+            "EXPLAIN (ANALYZE false) DELETE FROM commits",
+            Classification::Read,
+        );
+        assert_class(
+            "EXPLAIN (VERBOSE) DELETE FROM commits",
+            Classification::Read,
+        );
+    }
+
+    #[test]
+    fn functions_that_reach_around_the_read_only_guard_are_dangerous() {
+        // `set_config` is `SET` wearing a SELECT's hat — the exact thing DangerReason::
+        // SessionStateChange exists for.
+        assert_class(
+            "SELECT set_config('default_transaction_read_only', 'off', false)",
+            Classification::Dangerous,
+        );
+        assert_class(
+            "SELECT pg_catalog.set_config('default_transaction_read_only', 'off', false)",
+            Classification::Dangerous,
+        );
+        // A second session the read-only guard does not cover.
+        assert_class(
+            "SELECT * FROM dblink('dbname=x', 'DELETE FROM t') AS t(a text)",
+            Classification::Dangerous,
+        );
+        // Server-side filesystem and sequence mutation.
+        assert_class(
+            "SELECT pg_read_file('/etc/passwd')",
+            Classification::Dangerous,
+        );
+        assert_class("SELECT lo_import('/etc/passwd')", Classification::Dangerous);
+        assert_class("SELECT nextval('t_id_seq')", Classification::Dangerous);
+        assert_class("SELECT pg_ls_dir('/')", Classification::Dangerous);
+    }
+
+    #[test]
+    fn the_function_scan_reaches_every_syntactic_position() {
+        assert_class(
+            "SELECT 1 WHERE set_config('x', 'y', false) IS NOT NULL",
+            Classification::Dangerous,
+        );
+        assert_class(
+            "UPDATE t SET a = 1 WHERE set_config('x', 'y', false) IS NOT NULL",
+            Classification::Dangerous,
+        );
+        assert_class(
+            "WITH x AS (SELECT set_config('x', 'y', false)) SELECT * FROM x",
+            Classification::Dangerous,
+        );
+        assert_class(
+            "SELECT 1; SELECT set_config('x', 'y', false)",
+            Classification::Dangerous,
+        );
+    }
+
+    #[test]
+    fn ordinary_functions_stay_reads() {
+        // The scan is a targeted denylist, not an allowlist: everyday analytics SQL must not
+        // start reading as DANGEROUS or the guard becomes noise.
+        assert_class(
+            "SELECT count(*), date_trunc('day', created_at), coalesce(name, 'x')
+             FROM commits WHERE lower(name) LIKE 'a%'",
+            Classification::Read,
+        );
+        assert_class("SELECT current_setting('timezone')", Classification::Read);
     }
 
     #[test]

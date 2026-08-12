@@ -29,7 +29,10 @@ pub async fn run_statement(
     max_rows: usize,
 ) -> Result<ResultSet, DbError> {
     let started = std::time::Instant::now();
-    conn.set_statement_timeout(timeout).await?;
+    // One exclusive hold for the timeout, the describe and the statement itself: they are only
+    // meaningful together, and nothing else may slip a statement in between them.
+    let session = conn.exclusive().await;
+    session.set_statement_timeout(timeout).await?;
 
     let fetch_limit = i64::try_from(max_rows)
         .unwrap_or(i64::MAX)
@@ -40,9 +43,9 @@ pub async fn run_statement(
     // described (rare for a Read-classified statement — e.g. a bare `VALUES` list Postgres
     // refuses to describe positionally) fall back to the row description's names with an unknown
     // type rather than failing the whole query.
-    let described = conn.column_types(&wrapped).await.ok();
+    let described = session.column_types(&wrapped).await.ok();
 
-    let outcome = conn.simple(&wrapped).await?;
+    let outcome = session.simple(&wrapped).await?;
 
     let columns: Vec<ColumnMeta> = match described {
         Some(cols) if !cols.is_empty() => cols

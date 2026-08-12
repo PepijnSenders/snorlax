@@ -431,6 +431,28 @@ impl AppState {
                 }
                 Vec::new()
             }
+            AppEvent::WritePreflightFailed {
+                request_id,
+                message,
+            } => {
+                // No evidence, no unlock. The card has to go: leaving it up would leave a typed
+                // `unlock` one `enter` away from a write nothing measured.
+                let ours =
+                    matches!(&self.overlay, Overlay::Guard(card) if card.request_id == request_id);
+                if !ours {
+                    self.transcript.push(Turn::Error(message));
+                    return Vec::new();
+                }
+                self.overlay = Overlay::None;
+                self.prompt.undim();
+                self.inflight = None;
+                self.transcript.push(Turn::Error(message));
+                self.transcript.push(Turn::Refused(
+                    "pre-flight failed — the unlock is not offered without blast-radius evidence"
+                        .to_string(),
+                ));
+                self.record(HistoryOutcome::Cancelled)
+            }
             AppEvent::WriteFinished {
                 request_id,
                 outcome,
@@ -667,12 +689,17 @@ impl AppState {
         }
     }
 
-    /// Arm a write after the unlock phrase was typed exactly.
+    /// Arm a write after the unlock phrase was typed exactly *and* the pre-flight landed.
+    ///
+    /// The pre-flight is dispatched asynchronously while the card opens, so `enter` can arrive
+    /// first — typed fast, pasted, or on a large table where the verification `count(*)` takes
+    /// seconds, which is exactly when the blast radius matters most. Arming before it lands would
+    /// commit a write nothing measured.
     pub(crate) fn arm_write(&mut self) -> Vec<AppCommand> {
         let Overlay::Guard(card) = &self.overlay else {
             return Vec::new();
         };
-        if !card.is_unlocked() {
+        if !card.can_arm() {
             return Vec::new();
         }
         let classification = card.proposal.verified_classification();
@@ -684,11 +711,10 @@ impl AppState {
             return self.gate_proposal(card.proposal);
         }
 
-        let expected_rowcount = card
-            .preflight
-            .as_ref()
-            .and_then(|p| p.matched_rows)
-            .or(card.proposal.expected_rowcount);
+        // Only the pre-flight's measured rowcount, never the model's self-reported one: the whole
+        // point of measuring is to not take the model's word for the blast radius, and falling
+        // back to its number would let a wrong prediction validate itself.
+        let expected_rowcount = card.preflight.as_ref().and_then(|p| p.matched_rows);
         let request = WriteRequest {
             sql: card.proposal.sql.clone(),
             classification,
@@ -715,13 +741,24 @@ impl AppState {
     }
 
     /// Cancel whatever card is up, recording the turn as cancelled.
+    ///
+    /// A confirm card can be showing while the model is still streaming, and the guard card while
+    /// its pre-flight is still running, so this has to stop the work as well as hide the card —
+    /// otherwise `esc` only drops the events on the floor while the turn keeps burning tool calls
+    /// in the background. `ctrl+c` has always done this; `esc` now does the same thing.
     pub(crate) fn cancel_card(&mut self) -> Vec<AppCommand> {
         self.overlay = Overlay::None;
         self.prompt.undim();
-        self.inflight = None;
+        let inflight = self.inflight.take();
         self.stream.clear();
+        self.transcript.finish_thinking();
         self.transcript.push(Turn::Info("cancelled".to_string()));
-        self.record(HistoryOutcome::Cancelled)
+        let mut commands = match inflight {
+            Some(id) => vec![AppCommand::Cancel(id)],
+            None => Vec::new(),
+        };
+        commands.extend(self.record(HistoryOutcome::Cancelled));
+        commands
     }
 
     /// Emit the `RecordHistory` command for the pending turn, if there is one.
@@ -944,9 +981,22 @@ pub struct GuardCard {
 
 impl GuardCard {
     /// True when the typed text matches [`snorlax_core::UNLOCK_PHRASE`] exactly.
+    ///
+    /// This is only the ceremony half; see [`GuardCard::can_arm`] for what actually permits a
+    /// write to run.
     #[must_use]
     pub fn is_unlocked(&self) -> bool {
         self.typed == snorlax_core::UNLOCK_PHRASE
+    }
+
+    /// True when the write may actually be armed: the phrase is typed *and* the pre-flight
+    /// evidence the user is being asked to consent to is on screen.
+    ///
+    /// "No pre-flight, no unlock offer" — there is nothing to consent to before the blast radius
+    /// has been measured, and no measured rowcount for the transaction to verify against.
+    #[must_use]
+    pub fn can_arm(&self) -> bool {
+        self.is_unlocked() && self.preflight.is_some()
     }
 }
 
@@ -1210,13 +1260,18 @@ impl TableState {
     }
 
     /// True when the cursor is close enough to the end of the buffer to want another page.
+    ///
+    /// Measured against the *visible* rows, because that is what `cursor` indexes. Comparing it to
+    /// the raw fetched-row count stalls paging the moment a `/` filter narrows the view: the
+    /// cursor can then never reach the much larger unfiltered length, so the user would sit at the
+    /// bottom of a handful of matches with no way to discover the rest.
     #[must_use]
     pub fn wants_page(&self) -> bool {
         match &self.results {
             Some(results) => {
                 results.has_more
                     && !self.paging
-                    && self.cursor + PAGE_LOOKAHEAD >= results.rows.len()
+                    && self.cursor + PAGE_LOOKAHEAD >= self.visible_len()
             }
             None => false,
         }
@@ -1401,10 +1456,33 @@ mod tests {
         assert!(matches!(state.overlay, Overlay::None));
     }
 
+    /// Land pre-flight evidence on the open guard card, as the bridge would.
+    fn land_preflight(state: &mut AppState, matched_rows: Option<i64>) {
+        let Overlay::Guard(card) = &state.overlay else {
+            panic!("guard card");
+        };
+        let request_id = card.request_id;
+        let sql = card.proposal.sql.clone();
+        state.update(AppEvent::WritePreflightReady {
+            request_id,
+            preflight: Box::new(WritePreflight {
+                sql,
+                classification: Classification::Write,
+                verification_sql: Some("select * from t where id = 2".into()),
+                matched_rows,
+                sample: None,
+                inverse_sql: None,
+                reversible: snorlax_core::Reversibility::Unknown,
+                notes: Vec::new(),
+            }),
+        });
+    }
+
     #[test]
     fn arming_requires_the_exact_unlock_phrase() {
         let mut state = state();
         state.gate_proposal(QueryProposal::from_sql("update t set a = 1 where id = 2"));
+        land_preflight(&mut state, Some(1));
         if let Overlay::Guard(card) = &mut state.overlay {
             card.typed = "unlockk".into();
         }
@@ -1416,6 +1494,114 @@ mod tests {
             state.arm_write().as_slice(),
             [AppCommand::RunArmedWrite { .. }]
         ));
+    }
+
+    #[test]
+    fn arming_before_the_preflight_lands_does_nothing() {
+        // `enter` can beat the pre-flight round trip — trivially so on a big table, where the
+        // blast radius matters most. Arming there would commit a write nothing measured.
+        let mut state = state();
+        state.gate_proposal(QueryProposal::from_sql("update t set a = 1 where id = 2"));
+        if let Overlay::Guard(card) = &mut state.overlay {
+            card.typed = "unlock".into();
+        }
+        assert!(state.arm_write().is_empty());
+        assert!(matches!(state.overlay, Overlay::Guard(_)), "card stays up");
+
+        land_preflight(&mut state, Some(3));
+        let commands = state.arm_write();
+        let [AppCommand::RunArmedWrite { request, .. }] = commands.as_slice() else {
+            panic!("expected the armed write, got {commands:?}");
+        };
+        assert_eq!(request.expected_rowcount, Some(3));
+    }
+
+    #[test]
+    fn the_models_rowcount_never_substitutes_for_a_measured_one() {
+        let mut state = state();
+        let mut proposal = QueryProposal::from_sql("update t set a = 1 where id = 2");
+        proposal.expected_rowcount = Some(1);
+        state.gate_proposal(proposal);
+        // Pre-flight ran but could not measure anything (no verification select for this shape).
+        land_preflight(&mut state, None);
+        if let Overlay::Guard(card) = &mut state.overlay {
+            card.typed = "unlock".into();
+        }
+        let commands = state.arm_write();
+        let [AppCommand::RunArmedWrite { request, .. }] = commands.as_slice() else {
+            panic!("expected the armed write, got {commands:?}");
+        };
+        assert_eq!(
+            request.expected_rowcount, None,
+            "the model's own number must not validate the model's own write"
+        );
+    }
+
+    #[test]
+    fn a_failed_preflight_closes_the_guard_instead_of_leaving_it_armable() {
+        let mut state = state();
+        state.gate_proposal(QueryProposal::from_sql("update t set a = 1 where id = 2"));
+        let Overlay::Guard(card) = &state.overlay else {
+            panic!("guard card");
+        };
+        let request_id = card.request_id;
+        state.update(AppEvent::WritePreflightFailed {
+            request_id,
+            message: "pre-flight failed: connection lost".into(),
+        });
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(matches!(
+            state.transcript.turns.last(),
+            Some(Turn::Refused(_))
+        ));
+        assert!(state.arm_write().is_empty());
+    }
+
+    #[test]
+    fn esc_on_a_streaming_card_cancels_the_turn_rather_than_abandoning_it() {
+        // The background turn keeps streaming and calling tools otherwise; its events are just
+        // dropped as stale, which makes the leak invisible.
+        let mut state = state();
+        state.inflight = Some(RequestId(9));
+        state.update(AppEvent::LlmDelta {
+            request_id: RequestId(9),
+            text: r#"{"type":"query","sql":"select "#.into(),
+        });
+        assert!(matches!(state.overlay, Overlay::Confirm(_)));
+        let commands = state.update(AppEvent::Key(snorlax_core::KeyPress::plain(
+            snorlax_core::KeyCode::Esc,
+        )));
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, AppCommand::Cancel(RequestId(9)))),
+            "esc must stop the turn, not just hide the card: {commands:?}"
+        );
+    }
+
+    #[test]
+    fn a_filter_does_not_stall_pagination() {
+        let mut table = TableState::default();
+        table.load(
+            ResultSet {
+                columns: vec![ColumnMeta::new("id", "int4")],
+                rows: (0..PAGE_LOOKAHEAD * 4)
+                    .map(|i| Row::new(vec![Some(i.to_string())]))
+                    .collect(),
+                has_more: true,
+                ..ResultSet::default()
+            },
+            RequestId(1),
+        );
+        // Unfiltered, at the top: nothing to page in yet.
+        assert!(!table.wants_page());
+
+        // A filter that matches a handful of rows caps the cursor far below the raw row count,
+        // which used to mean `wants_page` could never fire again.
+        table.filter = Some("7".into());
+        table.cursor = table.visible_len().saturating_sub(1);
+        assert!(table.visible_len() < table.results.as_ref().unwrap().rows.len());
+        assert!(table.wants_page());
     }
 
     #[test]

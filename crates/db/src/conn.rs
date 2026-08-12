@@ -1,21 +1,31 @@
 //! Connection setup — layer 1 of the write guard.
 //!
 //! Every session opens with `SET SESSION default_transaction_read_only = on`, so Postgres itself
-//! refuses writes regardless of what the model produced. [`Connection::arm_write`] flips the GUC
-//! off for exactly one statement and [`Connection::relock`] puts it back; both are called only by
-//! [`crate::write::run_armed`].
+//! refuses writes regardless of what the model produced. Nothing ever turns that GUC off: an armed
+//! write instead opens its one transaction with `BEGIN READ WRITE`
+//! ([`Exclusive::begin_read_write`]), which is scoped to that transaction and dies with it on
+//! every exit path, including a lost connection. [`Connection::assert_read_only`] checks the guard
+//! is still on afterwards and poisons the connection when it is not.
+//!
+//! Statement execution is serialised behind [`Connection::exclusive`]. `tokio_postgres::Client`
+//! happily pipelines concurrent `&self` queries onto one session, and the TUI spawns a task per
+//! command — without the gate, a scroll-triggered page fetch or a schema refresh could land
+//! *inside* the armed write's transaction and be committed along with it.
 //!
 //! All statement execution in this crate goes through the simple query protocol
-//! ([`Connection::simple`]): every value comes back pre-rendered as text exactly like `psql` would
+//! ([`Exclusive::simple`]): every value comes back pre-rendered as text exactly like `psql` would
 //! show it, which sidesteps writing a `FromSql` mapping for every Postgres type (including
 //! user-defined enums, arrays, `numeric`, ...) — the TUI never needs the Postgres type system
-//! either (see `snorlax_core::Row`). Real column *type names* (for [`snorlax_core::ColumnMeta`])
-//! come from a separate `Describe`-only [`Connection::column_types`] call, which never executes
-//! anything.
+//! either (see `snorlax_core::Row`). The one exception is the armed write, which uses the extended
+//! protocol ([`Exclusive::execute`]) precisely *because* it cannot carry a second statement. Real
+//! column *type names* (for [`snorlax_core::ColumnMeta`]) come from a separate `Describe`-only
+//! [`Exclusive::column_types`] call, which never executes anything.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use snorlax_core::ConnectionInfo;
+use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::{Client, Config, SimpleQueryMessage};
 
 use crate::error::DbError;
@@ -34,6 +44,11 @@ pub struct Connection {
     client: Client,
     info: ConnectionInfo,
     task: tokio::task::JoinHandle<()>,
+    /// Serialises statement execution so nothing pipelines into an armed write's transaction.
+    gate: Mutex<()>,
+    /// Set when the session can no longer be trusted (the read-only guard could not be confirmed
+    /// back on). A poisoned connection reports itself dead so the bridge stops handing it out.
+    poisoned: AtomicBool,
 }
 
 impl Connection {
@@ -91,7 +106,13 @@ impl Connection {
             connect_ms,
         };
 
-        Ok(Self { client, info, task })
+        Ok(Self {
+            client,
+            info,
+            task,
+            gate: Mutex::new(()),
+            poisoned: AtomicBool::new(false),
+        })
     }
 
     /// Status-bar metadata: `user@host:port/db`, TLS, server version, connect time.
@@ -100,50 +121,73 @@ impl Connection {
         &self.info
     }
 
-    /// True while the underlying connection task is alive.
+    /// True while the underlying connection task is alive and the session is still trusted.
     #[must_use]
     pub fn is_alive(&self) -> bool {
-        !self.task.is_finished() && !self.client.is_closed()
+        !self.poisoned.load(Ordering::SeqCst)
+            && !self.task.is_finished()
+            && !self.client.is_closed()
+    }
+
+    /// Refuse to hand this session out again. Called when the read-only guard could not be
+    /// confirmed back on, which is not a state anything else may keep running on.
+    pub(crate) fn poison(&self) {
+        self.poisoned.store(true, Ordering::SeqCst);
+    }
+
+    /// Take the session for the duration of one statement (or one transaction).
+    ///
+    /// Every path that talks to Postgres goes through this, so exactly one statement is ever in
+    /// flight on the wire.
+    pub(crate) async fn exclusive(&self) -> Exclusive<'_> {
+        let guard = self.gate.lock().await;
+        Exclusive {
+            client: &self.client,
+            _guard: guard,
+        }
     }
 
     /// `SET statement_timeout`, applied per statement by the exec layer.
     pub async fn set_statement_timeout(&self, timeout: Duration) -> Result<(), DbError> {
-        let ms = timeout.as_millis();
-        self.client
-            .batch_execute(&format!("SET statement_timeout = {ms}"))
-            .await?;
-        Ok(())
+        self.exclusive().await.set_statement_timeout(timeout).await
     }
 
-    /// Flip `default_transaction_read_only` off for exactly one statement.
-    ///
-    /// Only [`crate::write::run_armed`] may call this, and it always pairs with
-    /// [`Connection::relock`] on every exit path.
-    pub(crate) async fn arm_write(&self) -> Result<(), DbError> {
-        self.client
-            .batch_execute("SET SESSION default_transaction_read_only = off")
-            .await?;
-        Ok(())
-    }
-
-    /// Restore the read-only guard. Infallible from the caller's point of view: a failure here
-    /// invalidates the connection rather than leaving it silently writable.
-    pub(crate) async fn relock(&self) -> Result<(), DbError> {
-        self.client
-            .batch_execute("SET SESSION default_transaction_read_only = on")
-            .await?;
-        Ok(())
-    }
-
-    /// True when the session is currently pinned read-only. Asserted after every armed write.
+    /// True when the session is currently pinned read-only.
     pub async fn is_read_only(&self) -> Result<bool, DbError> {
-        let outcome = self.simple("SHOW default_transaction_read_only").await?;
-        Ok(outcome
-            .rows
-            .first()
-            .and_then(|row| row.first())
-            .and_then(|cell| cell.as_deref())
-            == Some("on"))
+        self.exclusive().await.is_read_only().await
+    }
+
+    /// Confirm the read-only guard is still on, and poison the connection if it is not.
+    ///
+    /// Asserted after every armed write. A session that cannot be shown to be read-only again is
+    /// not one the rest of the app may keep using, so this takes the connection out of service
+    /// rather than logging and carrying on.
+    pub(crate) async fn assert_read_only(&self) -> Result<(), DbError> {
+        match self.exclusive().await.is_read_only().await {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                self.poison();
+                Err(DbError::WriteRefused(
+                    "the session did not go back to read-only".to_string(),
+                ))
+            }
+            Err(err) => {
+                self.poison();
+                Err(err)
+            }
+        }
+    }
+
+    /// Ask Postgres to cancel whatever this session is currently running.
+    ///
+    /// A protocol-level `CancelRequest` on a second socket; a no-op server-side when nothing is
+    /// running, so it is safe to fire speculatively.
+    pub async fn cancel_query(&self) -> Result<(), DbError> {
+        self.client
+            .cancel_token()
+            .cancel_query(tokio_postgres::NoTls)
+            .await?;
+        Ok(())
     }
 
     /// Close the session.
@@ -152,11 +196,23 @@ impl Connection {
         self.task.await.map_err(|_| DbError::ConnectionLost)
     }
 
-    /// The underlying driver client, for the rest of the crate.
-    pub(crate) fn client(&self) -> &Client {
-        &self.client
+    /// Run `sql` over the simple query protocol and collect its result as pre-rendered text.
+    pub(crate) async fn simple(&self, sql: &str) -> Result<SimpleOutcome, DbError> {
+        self.exclusive().await.simple(sql).await
     }
+}
 
+/// Exclusive use of the session for as long as this value is held.
+///
+/// Everything that reaches `tokio_postgres` goes through here, which is what makes "one statement
+/// at a time" — and therefore "nothing else can join the armed transaction" — true by
+/// construction rather than by convention.
+pub(crate) struct Exclusive<'a> {
+    client: &'a Client,
+    _guard: MutexGuard<'a, ()>,
+}
+
+impl Exclusive<'_> {
     /// Run `sql` over the simple query protocol and collect its result as pre-rendered text.
     ///
     /// This is the one place in the crate that talks to `tokio_postgres`'s row types directly;
@@ -192,11 +248,54 @@ impl Connection {
         })
     }
 
+    /// Run exactly one statement over the *extended* protocol and return its rowcount.
+    ///
+    /// Unlike [`Exclusive::simple`], this physically cannot carry a second `;`-separated statement
+    /// — Postgres rejects multiple commands in a prepared statement — which is why the armed write
+    /// uses it.
+    pub(crate) async fn execute(&self, sql: &str) -> Result<u64, DbError> {
+        Ok(self.client.execute(sql, &[]).await?)
+    }
+
+    /// Run a statement for its side effect only (`BEGIN`, `COMMIT`, `SET LOCAL`, ...).
+    pub(crate) async fn batch_execute(&self, sql: &str) -> Result<(), DbError> {
+        self.client.batch_execute(sql).await?;
+        Ok(())
+    }
+
+    /// Open the one transaction an armed write runs in, read-write.
+    ///
+    /// Transaction-scoped rather than session-scoped on purpose: `default_transaction_read_only`
+    /// is only ever the *default*, so starting a transaction `READ WRITE` overrides it for this
+    /// transaction alone. There is no window in which the session as a whole is writable, and no
+    /// failure path — including a dropped connection — that can leave it that way.
+    pub(crate) async fn begin_read_write(&self) -> Result<(), DbError> {
+        self.batch_execute("BEGIN READ WRITE").await
+    }
+
+    /// `SET statement_timeout` for subsequent statements on this session.
+    pub(crate) async fn set_statement_timeout(&self, timeout: Duration) -> Result<(), DbError> {
+        let ms = timeout.as_millis();
+        self.batch_execute(&format!("SET statement_timeout = {ms}"))
+            .await
+    }
+
+    /// Read the read-only guard's current value.
+    pub(crate) async fn is_read_only(&self) -> Result<bool, DbError> {
+        let outcome = self.simple("SHOW default_transaction_read_only").await?;
+        Ok(outcome
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|cell| cell.as_deref())
+            == Some("on"))
+    }
+
     /// `Describe` (Parse + Describe, never Bind/Execute — nothing runs) `sql` and return each
     /// output column's `(name, postgres type name)`.
     ///
     /// Used only to enrich [`snorlax_core::ColumnMeta`] with a real type name; the row *data*
-    /// always comes from [`Connection::simple`].
+    /// always comes from [`Exclusive::simple`].
     pub(crate) async fn column_types(&self, sql: &str) -> Result<Vec<(String, String)>, DbError> {
         let statement = self.client.prepare(sql).await?;
         Ok(statement

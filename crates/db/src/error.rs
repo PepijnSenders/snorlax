@@ -31,6 +31,23 @@ pub enum DbError {
     /// The armed transaction was rolled back.
     #[error("rolled back: {0}")]
     RolledBack(String),
+    /// `COMMIT` was sent but never acknowledged, so the write may or may not have been applied.
+    #[error(
+        "the COMMIT was not acknowledged — the write may or may not have been applied; check \
+         before retrying ({0})"
+    )]
+    CommitUnacknowledged(String),
+    /// An armed write failed *and* the read-only guard could not be confirmed back on afterwards.
+    #[error(
+        "{transaction} — and the read-only guard could not be confirmed afterwards ({guard}); \
+         the connection has been taken out of service, restart snorlax"
+    )]
+    WriteGuardUnconfirmed {
+        /// What the armed transaction itself reported.
+        transaction: String,
+        /// Why the guard could not be confirmed.
+        guard: String,
+    },
     /// The connection task died.
     #[error("connection lost")]
     ConnectionLost,

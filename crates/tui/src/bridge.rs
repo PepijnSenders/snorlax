@@ -7,6 +7,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -62,6 +63,25 @@ struct Shared {
     recent: RwLock<Vec<HistoryEntry>>,
     last_sql: RwLock<Option<String>>,
     cancel: Mutex<Option<oneshot::Sender<()>>>,
+    /// How many statements are on the wire, so `ctrl+c` only sends a Postgres `CancelRequest`
+    /// when there is something to cancel.
+    statements: AtomicUsize,
+}
+
+/// Counts one statement as in flight for as long as it is held.
+struct Busy(Arc<Shared>);
+
+impl Busy {
+    fn new(shared: &Arc<Shared>) -> Self {
+        shared.statements.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(shared))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.statements.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -99,6 +119,7 @@ impl Bridge {
             recent: RwLock::new(Vec::new()),
             last_sql: RwLock::new(None),
             cancel: Mutex::new(None),
+            statements: AtomicUsize::new(0),
         });
         Self {
             events,
@@ -141,7 +162,7 @@ impl Bridge {
             AppCommand::SubmitPrompt(request) => {
                 tokio::spawn(async move { submit_prompt(&shared, *request).await });
             }
-            AppCommand::CancelLlm(_) => {
+            AppCommand::Cancel(_) => {
                 let cancel = shared
                     .cancel
                     .lock()
@@ -150,6 +171,22 @@ impl Bridge {
                 if let Some(cancel) = cancel {
                     let _ = cancel.send(());
                 }
+                // Dropping the wait does not stop Postgres: a statement keeps running until it
+                // finishes or its `statement_timeout` fires. Send a real protocol-level
+                // CancelRequest so "cancelled" is true of the statement too, not just of the UI.
+                tokio::spawn(async move {
+                    if shared.statements.load(Ordering::SeqCst) == 0 {
+                        return;
+                    }
+                    let Ok(conn) = shared.connection().await else {
+                        return;
+                    };
+                    if let Err(err) = conn.cancel_query().await {
+                        shared.send(AppEvent::Error(format!(
+                            "could not cancel the running statement: {err}"
+                        )));
+                    }
+                });
             }
             AppCommand::RunQuery {
                 request_id,
@@ -175,6 +212,7 @@ impl Bridge {
                     });
                     *shared.last_sql.write().await = Some(sql.clone());
 
+                    let _busy = Busy::new(&shared);
                     let max_rows = shared.policy.read().await.max_rows;
                     match snorlax_db::exec::run_statement(
                         &conn,
@@ -244,9 +282,12 @@ impl Bridge {
                             request_id,
                             preflight: Box::new(preflight),
                         }),
-                        Err(err) => shared.send(AppEvent::Error(format!(
-                            "pre-flight failed: {err} — no unlock will be offered"
-                        ))),
+                        // This closes the guard card, which is what makes the message true: the
+                        // unlock really is not offered.
+                        Err(err) => shared.send(AppEvent::WritePreflightFailed {
+                            request_id,
+                            message: format!("pre-flight failed: {err}"),
+                        }),
                     }
                 });
             }
@@ -265,6 +306,7 @@ impl Bridge {
                             return;
                         }
                     };
+                    let _busy = Busy::new(&shared);
                     match snorlax_db::write::run_armed(&conn, &request).await {
                         Ok(outcome) => shared.send(AppEvent::WriteFinished {
                             request_id,

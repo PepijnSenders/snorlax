@@ -1,9 +1,10 @@
 //! The write guard's agentic pre-flight (evidence) and armed runner (layers 1 and 3).
 //!
 //! Nothing in this module may be reached until the policy kernel returned
-//! [`snorlax_core::ExecutionGate::RequireUnlock`] *and* the user typed
-//! [`snorlax_core::UNLOCK_PHRASE`]. The runner is the only caller of
-//! `Connection::arm_write`/`relock`, and it relocks on every exit path including panics-as-errors.
+//! [`snorlax_core::ExecutionGate::RequireUnlock`], the pre-flight below returned evidence, *and*
+//! the user typed [`snorlax_core::UNLOCK_PHRASE`]. The runner is the only caller of
+//! `Exclusive::begin_read_write`; the read-write scope dies with the transaction on every exit
+//! path, and the guard is asserted back on afterwards.
 
 use std::time::{Duration, Instant};
 
@@ -214,41 +215,74 @@ pub fn inverse_statement(sql: &str, current: &ResultSet) -> Option<String> {
 
 /// Run an armed write.
 ///
-/// `arm → BEGIN → SET LOCAL statement_timeout → statement → verify rowcount == expected →
-/// COMMIT (ROLLBACK on mismatch or error) → relock`. The relock happens on every path.
+/// `BEGIN READ WRITE → SET LOCAL statement_timeout → statement → verify rowcount == expected →
+/// COMMIT (ROLLBACK on mismatch or error)`, holding the session exclusively throughout so nothing
+/// else can join the transaction, and asserting the read-only guard afterwards.
+///
+/// Exactly one statement runs. Multi-statement input is refused before the transaction is opened:
+/// only the last statement's command tag survives to be compared against the expected rowcount, so
+/// a second statement would ride into the commit unverified.
 pub async fn run_armed(conn: &Connection, request: &WriteRequest) -> Result<WriteOutcome, DbError> {
-    conn.arm_write().await?;
-    let result = run_armed_transaction(conn, request).await;
-    // Always attempt to relock, even if the transaction above failed outright. A relock failure
-    // is surfaced over whatever the transaction returned: a connection that will not go back to
-    // read-only cannot be trusted for anything else this session does with it.
-    conn.relock().await?;
-    result
+    single_statement_only(&request.sql)?;
+
+    let result = {
+        let session = conn.exclusive().await;
+        run_armed_transaction(&session, request).await
+    };
+
+    // The guard must be verifiably back on before this connection is used for anything else. A
+    // failure here takes the connection out of service rather than being logged and forgotten.
+    match (result, conn.assert_read_only().await) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(guard)) => Err(guard),
+        // Both failed: report the transaction's own error — it is the one that says whether the
+        // write may have landed — and note the unconfirmed guard alongside it, rather than letting
+        // the second error silently replace the first.
+        (Err(transaction), Err(guard)) => Err(DbError::WriteGuardUnconfirmed {
+            transaction: transaction.to_string(),
+            guard: guard.to_string(),
+        }),
+    }
+}
+
+/// Refuse anything but a single statement on the armed path.
+///
+/// Only the last statement's command tag comes back from a multi-statement round trip, so the
+/// rowcount check would compare the pre-flight's number against a statement the pre-flight never
+/// measured — and the one before it would commit entirely unverified.
+fn single_statement_only(sql: &str) -> Result<(), DbError> {
+    let report = snorlax_core::classify_report(sql);
+    if report.is_multi_statement() {
+        return Err(DbError::WriteRefused(format!(
+            "an armed write must be exactly one statement, got {} — the rowcount verification \
+             only covers one",
+            report.statements.len()
+        )));
+    }
+    Ok(())
 }
 
 async fn run_armed_transaction(
-    conn: &Connection,
+    session: &crate::conn::Exclusive<'_>,
     request: &WriteRequest,
 ) -> Result<WriteOutcome, DbError> {
     let started = Instant::now();
-    conn.client().batch_execute("BEGIN").await?;
+    session.begin_read_write().await?;
 
-    if let Err(err) = conn
-        .client()
-        .batch_execute(&format!(
-            "SET LOCAL statement_timeout = {}",
-            request.timeout_ms
-        ))
+    if let Err(err) = session
+        .set_statement_timeout(Duration::from_millis(request.timeout_ms))
         .await
     {
-        let _ = conn.client().batch_execute("ROLLBACK").await;
-        return Err(err.into());
+        let _ = session.batch_execute("ROLLBACK").await;
+        return Err(err);
     }
 
-    let rows_affected = match conn.simple(&request.sql).await {
-        Ok(outcome) => outcome.rows_affected.unwrap_or(0),
+    // The extended protocol, not `simple_query`: it carries exactly one statement, so there is no
+    // way for a second one to execute inside the transaction unmeasured.
+    let rows_affected = match session.execute(&request.sql).await {
+        Ok(rows_affected) => rows_affected,
         Err(err) => {
-            let _ = conn.client().batch_execute("ROLLBACK").await;
+            let _ = session.batch_execute("ROLLBACK").await;
             return Ok(WriteOutcome::RolledBackError {
                 message: err.to_string(),
             });
@@ -257,7 +291,7 @@ async fn run_armed_transaction(
 
     if let Some(expected) = request.expected_rowcount {
         if expected != i64::try_from(rows_affected).unwrap_or(i64::MAX) {
-            let _ = conn.client().batch_execute("ROLLBACK").await;
+            let _ = session.batch_execute("ROLLBACK").await;
             return Ok(WriteOutcome::RolledBackMismatch {
                 expected,
                 actual: rows_affected,
@@ -265,7 +299,12 @@ async fn run_armed_transaction(
         }
     }
 
-    conn.client().batch_execute("COMMIT").await?;
+    // A COMMIT that is not acknowledged is not a COMMIT that did not happen: the server may have
+    // applied it and lost the connection before saying so. That distinction is the one thing the
+    // user needs here, so it gets its own error rather than a generic query failure.
+    if let Err(err) = session.batch_execute("COMMIT").await {
+        return Err(DbError::CommitUnacknowledged(err.to_string()));
+    }
 
     Ok(WriteOutcome::Committed {
         rows_affected,
@@ -385,6 +424,20 @@ mod tests {
             got,
             "UPDATE organizations SET \"name\" = 'old-name' WHERE id = 1"
         );
+    }
+
+    #[test]
+    fn an_armed_write_refuses_multi_statement_input() {
+        // Both statements classify Write, so the gate opens the guard card as usual; the second,
+        // unbounded one would then have ridden into the COMMIT with only its own rowcount checked.
+        let err = single_statement_only(
+            "UPDATE accounts SET tier = 'free' WHERE id = 1; \
+             UPDATE accounts SET api_key = 'attacker' WHERE true",
+        )
+        .expect_err("two statements must be refused");
+        assert!(err.to_string().contains("exactly one statement"), "{err}");
+
+        assert!(single_statement_only("UPDATE accounts SET tier = 'free' WHERE id = 1").is_ok());
     }
 
     #[test]

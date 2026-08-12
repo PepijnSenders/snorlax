@@ -141,12 +141,19 @@ pub enum AppEvent {
         /// Postgres error text.
         message: String,
     },
-    /// Pre-flight evidence for a pending write is ready; the guard card can be shown.
+    /// Pre-flight evidence for a pending write is ready; the unlock may now be offered.
     WritePreflightReady {
         /// Which request.
         request_id: RequestId,
         /// Blast radius, verification select, inverse statement.
         preflight: Box<WritePreflight>,
+    },
+    /// Pre-flight failed, so there is no evidence to gate the unlock on and the guard card closes.
+    WritePreflightFailed {
+        /// Which request.
+        request_id: RequestId,
+        /// Why, for the transcript.
+        message: String,
     },
     /// An armed write finished, one way or another.
     WriteFinished {
@@ -188,8 +195,10 @@ pub enum AppCommand {
     },
     /// Send a prompt to the model and run the tool loop.
     SubmitPrompt(Box<PromptRequest>),
-    /// Abandon an in-flight turn.
-    CancelLlm(RequestId),
+    /// Abandon whatever is in flight for this request: the LLM turn if one is streaming, and the
+    /// statement on the wire if one is running (a Postgres `CancelRequest`, not just a dropped
+    /// wait).
+    Cancel(RequestId),
     /// Execute a classified statement.
     RunQuery {
         /// Correlates the resulting events.

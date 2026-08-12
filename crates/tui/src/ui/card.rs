@@ -187,6 +187,7 @@ pub fn draw_guard(frame: &mut Frame<'_>, area: Rect, card: &GuardCard, tick: usi
     }
 
     let unlocked = card.is_unlocked();
+    let armable = card.can_arm();
     let unlock = Line::from(vec![
         Span::styled(
             format!("type {UNLOCK_PHRASE} to arm → "),
@@ -203,12 +204,18 @@ pub fn draw_guard(frame: &mut Frame<'_>, area: Rect, card: &GuardCard, tick: usi
                 .bg(theme::BG_ALT),
         ),
         Span::styled(
-            if unlocked {
-                "  ↵ arms this statement"
-            } else {
-                ""
+            match (unlocked, armable) {
+                (_, true) => "  ↵ arms this statement",
+                // Phrase typed, evidence not in yet: `enter` is deliberately inert until the
+                // pre-flight lands, so say so rather than looking armed.
+                (true, false) => "  waiting for pre-flight…",
+                (false, false) => "",
             },
-            Style::default().fg(theme::SUCCESS),
+            Style::default().fg(if armable {
+                theme::SUCCESS
+            } else {
+                theme::WARNING
+            }),
         ),
     ]);
     let actions = Line::from(vec![

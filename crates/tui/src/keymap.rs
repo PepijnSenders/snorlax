@@ -78,7 +78,7 @@ fn quit_or_cancel(state: &mut AppState) -> Vec<AppCommand> {
             state
                 .transcript
                 .push(Turn::Info("cancelled — ctrl+c again to quit".to_string()));
-            vec![AppCommand::CancelLlm(id)]
+            vec![AppCommand::Cancel(id)]
         }
         None => {
             state.should_quit = true;
@@ -284,8 +284,10 @@ fn confirm(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
     }
 }
 
-/// Write-guard keys: characters go into the unlock field, `enter` arms when it matches exactly,
-/// `v` toggles the verification select, `esc` cancels.
+/// Write-guard keys: characters go into the unlock field, `enter` arms when it matches exactly
+/// *and* the pre-flight evidence has landed (`arm_write` is a no-op until then, so the field stays
+/// editable and the card keeps showing its spinner), `v` toggles the verification select, `esc`
+/// cancels.
 fn guard(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
     match (key.code, key.mods) {
         (KeyCode::Esc, _) => return state.cancel_card(),
@@ -674,7 +676,7 @@ mod tests {
         let mut state = state();
         state.inflight = Some(RequestId(1));
         let (commands, _) = handle(&mut state, KeyPress::ctrl(KeyCode::Char('c')));
-        assert!(matches!(commands.as_slice(), [AppCommand::CancelLlm(_)]));
+        assert!(matches!(commands.as_slice(), [AppCommand::Cancel(_)]));
         assert!(!state.should_quit);
 
         let (commands, _) = handle(&mut state, KeyPress::ctrl(KeyCode::Char('c')));
