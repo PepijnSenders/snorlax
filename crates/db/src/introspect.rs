@@ -176,7 +176,7 @@ pub async fn catalog_hash(conn: &Connection) -> Result<SchemaHash, DbError> {
             ) e ON e.enumtypid = t.oid
          )
          SELECT COALESCE(string_agg(
-             rel.nspname || '.' || rel.relname || ':' || rel.relkind || '|' ||
+             rel.nspname || '.' || rel.relname || ':' || rel.relkind::text || '|' ||
              COALESCE(cols.sig, '') || '|' || COALESCE(cons.sig, '') || '|' || COALESCE(idx.sig, ''),
              '#' ORDER BY rel.oid
          ), '') || '||ENUMS:' || COALESCE((SELECT sig FROM enums), '')

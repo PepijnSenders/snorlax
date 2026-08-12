@@ -180,6 +180,8 @@ impl AppState {
 
             // ── startup ──────────────────────────────────────────────────────────────────
             AppEvent::Connected(info) => {
+                // Resolves the "connect — profile: …" spinner the startup sequence opened.
+                self.transcript.finish_tool(true);
                 self.transcript.push(Turn::Info(format!(
                     "{} ({}, {}ms)",
                     info,
@@ -197,6 +199,7 @@ impl AppState {
                 }]
             }
             AppEvent::ConnectFailed(message) => {
+                self.transcript.finish_tool(false);
                 self.transcript.push(Turn::Error(format!(
                     "could not connect: {message} — check the DSN and that postgres is reachable"
                 )));
@@ -310,9 +313,7 @@ impl AppState {
                 });
                 Vec::new()
             }
-            AppEvent::LlmToolResult {
-                request_id, ok, ..
-            } => {
+            AppEvent::LlmToolResult { request_id, ok, .. } => {
                 if self.is_stale(request_id) {
                     return Vec::new();
                 }
@@ -504,6 +505,12 @@ impl AppState {
         }
     }
 
+    /// Arm the double-tap quit: a second `ctrl+c` within [`QUIT_ARM_TICKS`] ticks exits.
+    pub(crate) fn arm_quit(&mut self) {
+        self.quit_armed = true;
+        self.quit_ticks = QUIT_ARM_TICKS;
+    }
+
     /// Drop events belonging to superseded work.
     #[must_use]
     pub fn is_stale(&self, id: RequestId) -> bool {
@@ -542,9 +549,9 @@ impl AppState {
 
         let selection = self.table.selection();
         let prompt = match self.refine_sql.take() {
-            Some(sql) => format!(
-                "Refine the statement below. Keep what still applies.\n\n{sql}\n\n{text}"
-            ),
+            Some(sql) => {
+                format!("Refine the statement below. Keep what still applies.\n\n{sql}\n\n{text}")
+            }
             None => text.clone(),
         };
         self.pending = Some(PendingTurn {
@@ -591,11 +598,13 @@ impl AppState {
             }
             ExecutionGate::Confirm => {
                 self.prompt.dim("awaiting confirmation…");
+                let timeout = self.timeout_label(classification);
                 self.overlay = Overlay::Confirm(Box::new(ConfirmCard {
                     proposal,
                     streaming: false,
                     classification,
                     request_id,
+                    timeout,
                 }));
                 Vec::new()
             }
@@ -747,11 +756,13 @@ impl AppState {
                 let mut proposal = QueryProposal::from_sql(sql);
                 proposal.explanation = String::new();
                 let classification = proposal.verified_classification();
+                let timeout = self.timeout_label(classification);
                 self.overlay = Overlay::Confirm(Box::new(ConfirmCard {
                     proposal,
                     streaming: true,
                     classification,
                     request_id,
+                    timeout,
                 }));
             }
             _ => {}
@@ -912,6 +923,8 @@ pub struct ConfirmCard {
     pub classification: Classification,
     /// Correlates the run command.
     pub request_id: RequestId,
+    /// `SET statement_timeout` this statement would run under, rendered for the meta row.
+    pub timeout: String,
 }
 
 /// State of the write-guard card.
@@ -1228,7 +1241,7 @@ pub enum SortDirection {
 }
 
 /// The prompt bar.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PromptState {
     /// The editor. Key presses are translated into `tui_textarea::Input` and handed here when the
     /// prompt has focus and nothing modal consumed them first.
@@ -1237,6 +1250,38 @@ pub struct PromptState {
     pub ghost: Option<String>,
     /// True while a card or guard has the bar disabled.
     pub dimmed: bool,
+}
+
+impl Default for PromptState {
+    fn default() -> Self {
+        Self {
+            input: styled_textarea(Vec::new()),
+            ghost: None,
+            dimmed: false,
+        }
+    }
+}
+
+/// A textarea dressed in the Poimandres palette.
+///
+/// The widget is constructed in several places (fresh, cleared, replaced by history), and all of
+/// them want the same look, so the styling lives here rather than in the drawing code — `ui` only
+/// ever sees `&AppState`.
+fn styled_textarea(lines: Vec<String>) -> tui_textarea::TextArea<'static> {
+    use ratatui::style::Style;
+
+    let mut input = tui_textarea::TextArea::new(lines);
+    input.set_style(Style::default().fg(crate::theme::FG));
+    // The default cursor-line style underlines the whole line, which reads as a typo in a prompt.
+    input.set_cursor_line_style(Style::default().fg(crate::theme::FG));
+    input.set_cursor_style(
+        Style::default()
+            .bg(crate::theme::ACCENT)
+            .fg(crate::theme::BG),
+    );
+    input.set_placeholder_text("ask about your database…");
+    input.set_placeholder_style(Style::default().fg(crate::theme::DIM));
+    input
 }
 
 impl PromptState {
@@ -1248,12 +1293,12 @@ impl PromptState {
 
     /// Empty the buffer.
     pub fn clear(&mut self) {
-        self.input = tui_textarea::TextArea::default();
+        self.input = styled_textarea(Vec::new());
     }
 
     /// Replace the buffer (history `p`, refine).
     pub fn set_text(&mut self, text: &str) {
-        self.input = tui_textarea::TextArea::new(text.lines().map(str::to_string).collect());
+        self.input = styled_textarea(text.lines().map(str::to_string).collect());
         self.input.move_cursor(tui_textarea::CursorMove::End);
     }
 
@@ -1283,13 +1328,17 @@ mod tests {
     use snorlax_core::{CliOverrides, ColumnMeta, ConfirmMode, Profile, Row, WritePolicy};
 
     fn state() -> AppState {
-        let policy = SessionPolicy::from_profile("dev", &Profile::default(), &CliOverrides::default());
+        let policy =
+            SessionPolicy::from_profile("dev", &Profile::default(), &CliOverrides::default());
         AppState::new(policy, "claude-sonnet-5".into())
     }
 
     fn results() -> ResultSet {
         ResultSet {
-            columns: vec![ColumnMeta::new("id", "int4"), ColumnMeta::new("name", "text")],
+            columns: vec![
+                ColumnMeta::new("id", "int4"),
+                ColumnMeta::new("name", "text"),
+            ],
             rows: vec![
                 Row::new(vec![Some("2".into()), Some("beta".into())]),
                 Row::new(vec![Some("10".into()), Some("alpha".into())]),
@@ -1338,7 +1387,10 @@ mod tests {
             [AppCommand::RecordHistory(_)]
         ));
         assert!(matches!(state.overlay, Overlay::None));
-        assert!(matches!(state.transcript.turns.last(), Some(Turn::Refused(_))));
+        assert!(matches!(
+            state.transcript.turns.last(),
+            Some(Turn::Refused(_))
+        ));
     }
 
     #[test]

@@ -3,8 +3,17 @@
 //! `snorlax [profile | postgres://…] [--mode …] [--allow-danger] [--model …] [--no-cache]`.
 //! Hand-rolled rather than pulling in clap: the surface is five flags.
 
-use snorlax_core::CliOverrides;
+use std::path::Path;
+use std::sync::Arc;
+
+use snorlax_core::config::ADHOC_PROFILE;
+use snorlax_core::{AppCommand, CliOverrides, ConfirmMode};
+use snorlax_llm::LlmClient;
+use snorlax_store::HistoryStore;
 use thiserror::Error;
+
+use crate::app::{AppState, Turn};
+use crate::bridge::{Bridge, BridgeSetup};
 
 /// Startup failures, printed to stderr before the terminal is ever put into raw mode.
 #[derive(Debug, Error)]
@@ -53,7 +62,72 @@ pub struct Args {
 
 /// Parse `std::env::args`.
 pub fn parse() -> Result<Args, StartupError> {
-    todo!("hand-roll the flag loop, handling --help/--version by printing and exiting")
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let args = parse_from(argv)?;
+    Ok(args)
+}
+
+/// The flag loop, split out so it is testable without touching `std::env`.
+///
+/// `--help` and `--version` print and exit here; everything else ends up in [`Args`].
+pub fn parse_from(argv: Vec<String>) -> Result<Args, StartupError> {
+    let mut args = Args::default();
+    let mut rest = argv.into_iter().peekable();
+
+    while let Some(argument) = rest.next() {
+        // Accept both `--flag value` and `--flag=value`.
+        let (flag, inline) = match argument.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => {
+                (flag.to_string(), Some(value.to_string()))
+            }
+            _ => (argument.clone(), None),
+        };
+        let mut value = |flag: &str| -> Result<String, StartupError> {
+            inline
+                .clone()
+                .or_else(|| rest.next())
+                .ok_or_else(|| StartupError::Usage(format!("{flag} needs a value")))
+        };
+
+        match flag.as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("snorlax {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "--allow-danger" => args.overrides.allow_danger = true,
+            "--no-cache" => args.overrides.force_schema_refresh = true,
+            "--mode" => args.overrides.mode = Some(parse_mode(&value("--mode")?)?),
+            "--model" => args.overrides.model = Some(value("--model")?),
+            "--config" => args.config_path = Some(value("--config")?),
+            other if other.starts_with('-') => {
+                return Err(StartupError::Usage(format!("unknown option {other}")));
+            }
+            other => {
+                if args.target.is_some() {
+                    return Err(StartupError::Usage(format!(
+                        "unexpected argument {other} — only one profile or dsn is accepted"
+                    )));
+                }
+                args.target = Some(other.to_string());
+            }
+        }
+    }
+
+    Ok(args)
+}
+
+fn parse_mode(value: &str) -> Result<ConfirmMode, StartupError> {
+    match value {
+        "confirm" => Ok(ConfirmMode::Confirm),
+        "auto-reads" | "auto" => Ok(ConfirmMode::AutoReads),
+        other => Err(StartupError::Usage(format!(
+            "unknown mode {other} — expected confirm or auto-reads"
+        ))),
+    }
 }
 
 /// Parse, resolve the profile, set up the terminal, and run the event loop to completion.
@@ -61,5 +135,163 @@ pub fn parse() -> Result<Args, StartupError> {
 /// Restores the terminal on every exit path, including errors — a panic mid-draw must not leave
 /// the user in raw mode.
 pub fn run() -> Result<(), StartupError> {
-    todo!("parse args, load config, build the tokio runtime, enter the alt screen, run the loop")
+    let args = parse()?;
+
+    snorlax_store::paths::ensure_dirs()?;
+    let config = match &args.config_path {
+        Some(path) => snorlax_store::config::load_from(Path::new(path))?,
+        None => snorlax_store::config::load()?,
+    };
+    let resolved =
+        snorlax_store::profile::resolve(&config, args.target.as_deref(), &args.overrides)?;
+
+    let store = Arc::new(HistoryStore::open()?);
+    let data_dir = snorlax_store::paths::data_dir()?;
+
+    let mut llm_config = config.llm.clone();
+    llm_config.model = resolved.model.clone();
+    let llm = LlmClient::new(llm_config.clone())?;
+
+    // Everything above can fail loudly on a normal terminal. Only now does the screen change.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let mut state = AppState::new(resolved.policy.clone(), resolved.model.clone());
+    state.endpoint = llm_config.endpoint.clone();
+    state.force_schema_on_start = args.overrides.force_schema_refresh;
+    state.transcript.push(Turn::Info(format!(
+        "snorlax {} — profile {} · model {}",
+        env!("CARGO_PKG_VERSION"),
+        resolved.name,
+        resolved.model
+    )));
+    state.transcript.push(Turn::Tool {
+        summary: format!("connect — profile: {}", resolved.name),
+        done: false,
+        ok: true,
+    });
+
+    let mut bridge = Bridge::new(BridgeSetup {
+        llm_config,
+        llm,
+        store,
+        profile: resolved.name.clone(),
+        persist_model: resolved.name != ADHOC_PROFILE,
+        data_dir,
+        policy: resolved.policy.clone(),
+    });
+
+    install_panic_hook();
+    let dsn = resolved.dsn.clone();
+    // Everything from here on runs inside the runtime: the bridge spawns a task per command.
+    runtime.block_on(async move {
+        let mut terminal = init_terminal()?;
+        watch_for_termination(bridge.events.clone());
+        // The startup sequence is just the first command — connect → schema sync → context
+        // restore is chained by `AppState::update`, and each step lands in the transcript.
+        bridge.dispatch(AppCommand::Connect { dsn });
+        let outcome = crate::bridge::run_loop(&mut terminal, &mut state, &mut bridge).await;
+        restore_terminal();
+        outcome
+    })?;
+    Ok(())
+}
+
+/// Shut the loop down cleanly when the terminal goes away.
+///
+/// `ctrl+c` never reaches us as a signal (raw mode delivers it as a key), but a closed terminal
+/// emulator or a `kill` does, and the alternate screen must still be left behind.
+fn watch_for_termination(events: tokio::sync::mpsc::UnboundedSender<snorlax_core::AppEvent>) {
+    #[cfg(unix)]
+    tokio::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = hup.recv() => {}
+        }
+        let _ = events.send(snorlax_core::AppEvent::Quit);
+    });
+    #[cfg(not(unix))]
+    let _ = events;
+}
+
+/// Enter the alternate screen and raw mode, plus bracketed paste for the prompt bar.
+fn init_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
+    let terminal = ratatui::try_init()?;
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
+    Ok(terminal)
+}
+
+/// Put the terminal back exactly as it was found. Safe to call more than once.
+fn restore_terminal() {
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
+    ratatui::restore();
+}
+
+/// Restore the terminal before a panic prints, so the backtrace is readable and the shell is
+/// usable afterwards.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        previous(info);
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, StartupError> {
+        parse_from(args.iter().map(|a| (*a).to_string()).collect())
+    }
+
+    #[test]
+    fn a_bare_profile_is_the_target() {
+        let args = parse(&["dev"]).expect("a profile name parses");
+        assert_eq!(args.target.as_deref(), Some("dev"));
+        assert!(!args.overrides.allow_danger);
+    }
+
+    #[test]
+    fn flags_parse_in_both_spellings() {
+        let args = parse(&[
+            "postgres://localhost/db",
+            "--mode",
+            "auto-reads",
+            "--model=claude-opus-5",
+            "--allow-danger",
+            "--no-cache",
+            "--config",
+            "/tmp/c.toml",
+        ])
+        .expect("every documented flag parses");
+        assert_eq!(args.target.as_deref(), Some("postgres://localhost/db"));
+        assert_eq!(args.overrides.mode, Some(ConfirmMode::AutoReads));
+        assert_eq!(args.overrides.model.as_deref(), Some("claude-opus-5"));
+        assert!(args.overrides.allow_danger);
+        assert!(args.overrides.force_schema_refresh);
+        assert_eq!(args.config_path.as_deref(), Some("/tmp/c.toml"));
+    }
+
+    #[test]
+    fn unknown_options_and_modes_are_usage_errors() {
+        assert!(matches!(parse(&["--nope"]), Err(StartupError::Usage(_))));
+        assert!(matches!(
+            parse(&["--mode", "yolo"]),
+            Err(StartupError::Usage(_))
+        ));
+        assert!(matches!(parse(&["--mode"]), Err(StartupError::Usage(_))));
+        assert!(matches!(
+            parse(&["one", "two"]),
+            Err(StartupError::Usage(_))
+        ));
+    }
 }

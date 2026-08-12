@@ -5,10 +5,6 @@
 //! client and the history store, consume `AppCommand`s and emit `AppEvent`s over an mpsc channel
 //! that crossterm's `EventStream` also feeds.
 
-// Scaffold: every item below is reachable only from a `todo!()` body, so the binary looks entirely
-// dead to rustc. Delete this once the loop is implemented.
-#![allow(dead_code)]
-
 mod app;
 mod bridge;
 mod cli;

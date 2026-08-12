@@ -155,7 +155,10 @@ mod tests {
     #[test]
     fn model_with_an_id_persists_it() {
         let mut state = state();
-        let commands = execute(&mut state, SlashCommand::Model(Some("claude-opus-5".into())));
+        let commands = execute(
+            &mut state,
+            SlashCommand::Model(Some("claude-opus-5".into())),
+        );
         assert!(matches!(commands.as_slice(), [AppCommand::SetModel(id)] if id == "claude-opus-5"));
         assert_eq!(state.model, "claude-opus-5");
     }

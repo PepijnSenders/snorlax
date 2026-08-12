@@ -475,11 +475,8 @@ async fn submit_prompt(shared: &Arc<Shared>, request: snorlax_core::PromptReques
         selection: request.selection,
         policy: shared.policy.read().await.clone(),
     };
-    let tools = crate::wiring::tool_context(
-        conn,
-        Arc::clone(&shared.store),
-        shared.profile.clone(),
-    );
+    let tools =
+        crate::wiring::tool_context(conn, Arc::clone(&shared.store), shared.profile.clone());
 
     let client = shared.llm.read().await.clone();
     let mut turn = match client.start_turn(context, tools).await {
@@ -578,8 +575,7 @@ fn copy_to_clipboard(text: &str) {
 
 /// Minimal standard base64 (no line wrapping), for the OSC 52 payload.
 fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b = [
@@ -617,7 +613,9 @@ pub fn translate(event: crossterm::event::Event) -> Option<AppEvent> {
                     .modifiers
                     .contains(crossterm::event::KeyModifiers::CONTROL),
                 alt: key.modifiers.contains(crossterm::event::KeyModifiers::ALT),
-                shift: key.modifiers.contains(crossterm::event::KeyModifiers::SHIFT),
+                shift: key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::SHIFT),
             };
             let code = match key.code {
                 crossterm::event::KeyCode::Char(c) => KeyCode::Char(c),
@@ -768,7 +766,10 @@ mod tests {
         let Some(AppEvent::Key(key)) = translate(event) else {
             panic!("expected a key event");
         };
-        assert_eq!(key, snorlax_core::KeyPress::ctrl(snorlax_core::KeyCode::Char('r')));
+        assert_eq!(
+            key,
+            snorlax_core::KeyPress::ctrl(snorlax_core::KeyCode::Char('r'))
+        );
     }
 
     #[test]

@@ -70,7 +70,7 @@ fn global(state: &mut AppState, key: KeyPress) -> Option<Vec<AppCommand>> {
 fn quit_or_cancel(state: &mut AppState) -> Vec<AppCommand> {
     match state.inflight.take() {
         Some(id) => {
-            state.quit_armed = true;
+            state.arm_quit();
             state.stream.clear();
             state.overlay = Overlay::None;
             state.prompt.undim();
@@ -90,7 +90,14 @@ fn quit_or_cancel(state: &mut AppState) -> Vec<AppCommand> {
 /// Prompt-bar keys. Anything not bound here falls through to the textarea.
 fn prompt(state: &mut AppState, key: KeyPress) -> (Vec<AppCommand>, bool) {
     match (key.code, key.mods) {
-        (KeyCode::Enter, KeyMods { shift: false, alt: false, .. }) => (state.submit_prompt(), true),
+        (
+            KeyCode::Enter,
+            KeyMods {
+                shift: false,
+                alt: false,
+                ..
+            },
+        ) => (state.submit_prompt(), true),
         (KeyCode::Tab, KeyMods::NONE) => {
             if state.table.results.is_some() {
                 state.focus = Focus::Table;
@@ -114,7 +121,14 @@ fn prompt(state: &mut AppState, key: KeyPress) -> (Vec<AppCommand>, bool) {
 fn table(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
     if state.table.filtering {
         match (key.code, key.mods) {
-            (KeyCode::Char(c), KeyMods { ctrl: false, alt: false, .. }) => {
+            (
+                KeyCode::Char(c),
+                KeyMods {
+                    ctrl: false,
+                    alt: false,
+                    ..
+                },
+            ) => {
                 state.table.filter.get_or_insert_with(String::new).push(c);
                 state.table.cursor = 0;
             }
@@ -259,9 +273,9 @@ fn confirm(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
             if let Some(prompt) = state.pending.as_ref().and_then(|p| p.prompt.clone()) {
                 state.prompt.set_text(&prompt);
             }
-            state
-                .transcript
-                .push(Turn::Info("refining — the statement rides along".to_string()));
+            state.transcript.push(Turn::Info(
+                "refining — the statement rides along".to_string(),
+            ));
             state.inflight = None;
             Vec::new()
         }
@@ -287,7 +301,14 @@ fn guard(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
         (KeyCode::Char('v'), KeyMods::NONE) => {
             card.showing_verification = !card.showing_verification;
         }
-        (KeyCode::Char(c), KeyMods { ctrl: false, alt: false, .. }) => card.typed.push(c),
+        (
+            KeyCode::Char(c),
+            KeyMods {
+                ctrl: false,
+                alt: false,
+                ..
+            },
+        ) => card.typed.push(c),
         (KeyCode::Backspace, _) => {
             card.typed.pop();
         }
@@ -337,7 +358,14 @@ fn history(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
     let typing = matches!(&state.overlay, Overlay::History(o) if o.typing);
     if typing {
         match (key.code, key.mods) {
-            (KeyCode::Char(c), KeyMods { ctrl: false, alt: false, .. }) => {
+            (
+                KeyCode::Char(c),
+                KeyMods {
+                    ctrl: false,
+                    alt: false,
+                    ..
+                },
+            ) => {
                 if let Overlay::History(overlay) = &mut state.overlay {
                     overlay.filter.push(c);
                     overlay.cursor = 0;

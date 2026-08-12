@@ -35,9 +35,33 @@ pub enum DbError {
     #[error("connection lost")]
     ConnectionLost,
     /// Underlying driver error that does not fit the cases above.
-    #[error(transparent)]
+    #[error("{}", pg_message(.0))]
     Postgres(#[from] tokio_postgres::Error),
     /// Filesystem error while handling the digest cache.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+/// Render a driver error the way the transcript needs it.
+///
+/// `tokio_postgres::Error`'s own `Display` is the literal string `"db error"` — the message,
+/// detail, hint and SQLSTATE all live one level down, in the `DbError` it wraps. Surfacing that
+/// wrapper verbatim would make every failed statement in the TUI read `db error`, so unwrap it
+/// here, once, for every path that produces one.
+fn pg_message(error: &tokio_postgres::Error) -> String {
+    let Some(db) = error.as_db_error() else {
+        return match std::error::Error::source(error) {
+            Some(source) => format!("{error}: {source}"),
+            None => error.to_string(),
+        };
+    };
+
+    let mut out = db.message().to_string();
+    if let Some(detail) = db.detail() {
+        out.push_str(&format!(" — {detail}"));
+    }
+    if let Some(hint) = db.hint() {
+        out.push_str(&format!(" (hint: {hint})"));
+    }
+    format!("{out} [{}]", db.code().code())
 }
