@@ -287,6 +287,10 @@ const GLOBAL_KEYS: &[(&str, &str)] = &[
         "tab",
         "toggle focus between the prompt and the results table",
     ),
+    (
+        "↑ / ↓",
+        "recall earlier prompts, including from previous sessions",
+    ),
     ("shift+tab", "cycle the confirm mode (confirm ▸ auto-reads)"),
     (
         "ctrl+←/→",

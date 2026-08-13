@@ -114,7 +114,18 @@ fn prompt(state: &mut AppState, key: KeyPress) -> (Vec<AppCommand>, bool) {
             }
             (Vec::new(), true)
         }
+        // Shell-style recall. Only from the edge lines, so a multi-line prompt can still be
+        // navigated with the arrows.
+        (KeyCode::Up, KeyMods::NONE) if state.prompt.on_first_line() => {
+            state.recall_previous();
+            (Vec::new(), true)
+        }
+        (KeyCode::Down, KeyMods::NONE) if state.recall.is_some() && state.prompt.on_last_line() => {
+            state.recall_next();
+            (Vec::new(), true)
+        }
         (KeyCode::Esc, KeyMods::NONE) => {
+            state.end_recall();
             if !state.prompt.text().trim().is_empty() {
                 state.prompt.clear();
             } else {

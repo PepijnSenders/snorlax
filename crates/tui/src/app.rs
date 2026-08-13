@@ -77,6 +77,13 @@ pub struct AppState {
     pub editor: Option<EditorTarget>,
     /// SQL kept as context by `r` (refine prompt).
     pub refine_sql: Option<String>,
+    /// Prompts this profile has seen, oldest first — restored history plus this session's, for
+    /// `↑` recall in the prompt bar.
+    pub prompt_history: Vec<String>,
+    /// Position in [`AppState::prompt_history`] while recalling; `None` when not browsing.
+    pub recall: Option<usize>,
+    /// What was typed before recall started, restored by pressing `↓` past the newest entry.
+    pub draft: String,
     /// `--no-cache`: force the first schema sync to rebuild.
     pub force_schema_on_start: bool,
     /// True once the startup sequence finished.
@@ -144,6 +151,9 @@ impl AppState {
             pending: None,
             editor: None,
             refine_sql: None,
+            prompt_history: Vec::new(),
+            recall: None,
+            draft: String::new(),
             force_schema_on_start: false,
             startup_done: false,
             quit_ticks: 0,
@@ -166,6 +176,16 @@ impl AppState {
             AppEvent::Key(key) => {
                 let (commands, consumed) = keymap::handle(self, key);
                 if !consumed {
+                    // Editing a recalled prompt makes it the user's own text: stop browsing, so a
+                    // later `↓` cannot replace what they just typed.
+                    if matches!(
+                        key.code,
+                        snorlax_core::KeyCode::Char(_)
+                            | snorlax_core::KeyCode::Backspace
+                            | snorlax_core::KeyCode::Delete
+                    ) {
+                        self.recall = None;
+                    }
                     self.prompt.feed(key);
                 }
                 commands
@@ -258,6 +278,11 @@ impl AppState {
             AppEvent::HistoryRestored { entries, sessions } => {
                 self.sessions = sessions;
                 self.restored_entries = entries.len();
+                // Entries arrive newest first; recall wants oldest first so `↑` walks backwards
+                // through time the way a shell does.
+                for prompt in entries.iter().rev().filter_map(|e| e.prompt.clone()) {
+                    self.remember_prompt(prompt);
+                }
                 let last = entries
                     .first()
                     .and_then(|e| e.prompt.clone())
@@ -576,6 +601,10 @@ impl AppState {
             return Vec::new();
         }
         self.prompt.clear();
+        // Slash commands are remembered too: re-running `/model` is as common as re-running a
+        // question, and a shell does not filter its history either.
+        self.remember_prompt(text.clone());
+        self.end_recall();
 
         if let Some(parsed) = crate::slash::parse(&text) {
             return match parsed {
@@ -611,6 +640,58 @@ impl AppState {
             selection,
             result_context: self.table.result().cloned().map(Box::new),
         }))]
+    }
+
+    /// Add a prompt to the recall ring, collapsing an immediate repeat.
+    pub(crate) fn remember_prompt(&mut self, prompt: String) {
+        let prompt = prompt.trim().to_string();
+        if prompt.is_empty() || self.prompt_history.last() == Some(&prompt) {
+            return;
+        }
+        self.prompt_history.push(prompt);
+    }
+
+    /// Stop browsing history, leaving whatever is in the bar alone.
+    pub(crate) fn end_recall(&mut self) {
+        self.recall = None;
+        self.draft.clear();
+    }
+
+    /// `↑`: step back through previous prompts.
+    ///
+    /// The first step stashes whatever was half-typed, so `↓` back past the newest entry returns
+    /// it rather than losing it.
+    pub(crate) fn recall_previous(&mut self) {
+        if self.prompt_history.is_empty() {
+            return;
+        }
+        let next = match self.recall {
+            None => {
+                self.draft = self.prompt.text();
+                self.prompt_history.len() - 1
+            }
+            Some(0) => return,
+            Some(index) => index - 1,
+        };
+        self.recall = Some(next);
+        let text = self.prompt_history[next].clone();
+        self.prompt.set_text(&text);
+    }
+
+    /// `↓`: step forward again, ending at the stashed draft.
+    pub(crate) fn recall_next(&mut self) {
+        let Some(index) = self.recall else {
+            return;
+        };
+        if index + 1 < self.prompt_history.len() {
+            self.recall = Some(index + 1);
+            let text = self.prompt_history[index + 1].clone();
+            self.prompt.set_text(&text);
+        } else {
+            let draft = std::mem::take(&mut self.draft);
+            self.prompt.set_text(&draft);
+            self.recall = None;
+        }
     }
 
     /// Apply the policy kernel to a proposal and set up the right card.
@@ -1422,6 +1503,18 @@ impl PromptState {
         self.input = styled_textarea(Vec::new());
     }
 
+    /// True when the cursor sits on the first line, so `↑` means "recall" rather than "move up".
+    #[must_use]
+    pub fn on_first_line(&self) -> bool {
+        self.input.cursor().0 == 0
+    }
+
+    /// True when the cursor sits on the last line, the mirror of [`PromptState::on_first_line`].
+    #[must_use]
+    pub fn on_last_line(&self) -> bool {
+        self.input.cursor().0 + 1 >= self.input.lines().len()
+    }
+
     /// Replace the buffer (history `p`, refine).
     pub fn set_text(&mut self, text: &str) {
         self.input = styled_textarea(text.lines().map(str::to_string).collect());
@@ -1491,6 +1584,48 @@ mod tests {
             "the next thing typed is a prompt, not a table command"
         );
         assert!(state.table.result().is_some(), "rows still loaded");
+    }
+
+    #[test]
+    fn up_recalls_previous_prompts_and_down_returns_the_draft() {
+        let mut state = state();
+        state.remember_prompt("count the organizations".into());
+        state.remember_prompt("show me the newest commits".into());
+        state.prompt.set_text("half-typed");
+
+        state.recall_previous();
+        assert_eq!(state.prompt.text(), "show me the newest commits");
+        state.recall_previous();
+        assert_eq!(state.prompt.text(), "count the organizations");
+        // Already at the oldest: stay put rather than wrapping or clearing.
+        state.recall_previous();
+        assert_eq!(state.prompt.text(), "count the organizations");
+
+        state.recall_next();
+        assert_eq!(state.prompt.text(), "show me the newest commits");
+        state.recall_next();
+        assert_eq!(state.prompt.text(), "half-typed", "the draft comes back");
+        assert!(state.recall.is_none());
+    }
+
+    #[test]
+    fn recall_collapses_repeats_and_ignores_blanks() {
+        let mut state = state();
+        state.remember_prompt("same".into());
+        state.remember_prompt("same".into());
+        state.remember_prompt("   ".into());
+        assert_eq!(state.prompt_history, vec!["same".to_string()]);
+    }
+
+    #[test]
+    fn submitting_adds_to_recall_history() {
+        let mut state = state();
+        state.prompt.set_text("count the organizations");
+        state.submit_prompt();
+        assert_eq!(
+            state.prompt_history,
+            vec!["count the organizations".to_string()]
+        );
     }
 
     #[test]
