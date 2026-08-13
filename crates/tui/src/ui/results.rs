@@ -243,9 +243,10 @@ pub fn footer(state: &AppState) -> String {
 /// Right-hand key hints in the pane footer.
 fn hints(state: &AppState) -> &'static str {
     match (state.focus, state.table.sets.len() > 1) {
-        (Focus::Table, true) => "[/] tabs · jk scroll · space mark · a ask · s sort · / filter",
+        (Focus::Table, true) => "[/]/1-9 switch result · jk scroll · space mark · a ask · / filter",
         (Focus::Table, false) => "↑↓/jk scroll · space mark · a ask · s sort · / filter · y yank",
-        (Focus::Prompt, _) => "tab to focus",
+        (Focus::Prompt, true) => "ctrl+←/→ switch result · tab to focus",
+        (Focus::Prompt, false) => "tab to focus",
     }
 }
 

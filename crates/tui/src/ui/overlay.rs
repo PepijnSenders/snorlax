@@ -289,6 +289,10 @@ const GLOBAL_KEYS: &[(&str, &str)] = &[
     ),
     ("shift+tab", "cycle the confirm mode (confirm ▸ auto-reads)"),
     (
+        "ctrl+←/→",
+        "switch result tab when a prompt produced several ([/] or 1-9 in the table)",
+    ),
+    (
         "ctrl+r",
         "history overlay: fuzzy search, rerun, edit, delete",
     ),

@@ -62,6 +62,16 @@ fn global(state: &mut AppState, key: KeyPress) -> Option<Vec<AppCommand>> {
             });
             Some(vec![AppCommand::RefreshSchema { force: true }])
         }
+        // Batch tabs, reachable without focusing the table first: `[`/`]` and the digits are
+        // printable, so from the prompt they have to type rather than switch.
+        (KeyCode::Left, KeyMods { ctrl: true, .. }) if !guarded => {
+            state.table.cycle(-1);
+            Some(Vec::new())
+        }
+        (KeyCode::Right, KeyMods { ctrl: true, .. }) if !guarded => {
+            state.table.cycle(1);
+            Some(Vec::new())
+        }
         _ => None,
     }
 }
@@ -591,6 +601,15 @@ pub fn keybar(state: &AppState) -> Vec<(&'static str, &'static str)> {
         Overlay::ModelPicker(_) => vec![("↑↓", "move"), ("↵", "select"), ("esc", "close")],
         Overlay::Help => vec![("any key", "close")],
         Overlay::None => match state.focus {
+            // With a batch on screen, switching result tabs is the thing most worth advertising:
+            // `[`/`]` type into the prompt from here, so the arrows are the way across.
+            Focus::Prompt if state.table.sets.len() > 1 => vec![
+                ("ctrl+←/→", "switch result"),
+                ("tab", "focus table"),
+                ("ctrl+r", "history"),
+                ("shift+tab", "mode"),
+                ("ctrl+c", "quit"),
+            ],
             Focus::Prompt => vec![
                 ("tab", "focus table"),
                 ("ctrl+r", "history"),
