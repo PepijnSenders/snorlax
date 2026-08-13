@@ -913,6 +913,20 @@ pub async fn run_loop(
         }
 
         for event in queue {
+            // An inline viewport's height is fixed at construction, so a window that changed size
+            // needs a new one — otherwise the live area keeps the old height and ends up stranded
+            // off-screen or overlapping the transcript.
+            if let AppEvent::Resize { height, .. } = event {
+                let wanted = crate::cli::viewport_height(height);
+                if wanted != terminal.get_frame().area().height {
+                    // Erase the old live area first, and flush it: the replacement draws itself
+                    // lower down, and without this the previous frame is left behind as a second,
+                    // reflowed copy of the prompt sitting in the scrollback.
+                    terminal.clear()?;
+                    ratatui::backend::Backend::flush(terminal.backend_mut())?;
+                    *terminal = crate::cli::new_terminal(wanted)?;
+                }
+            }
             for command in state.update(event) {
                 match command {
                     AppCommand::OpenEditor(sql) => {

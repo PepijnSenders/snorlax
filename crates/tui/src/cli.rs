@@ -272,21 +272,30 @@ fn start_logging() {
 /// area — so the terminal's own selection, scrollback and copy all work on them, and the session
 /// is still there afterwards.
 fn init_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
-    let height = viewport_height();
-    let terminal = ratatui::try_init_with_options(ratatui::TerminalOptions {
-        viewport: ratatui::Viewport::Inline(height),
-    })?;
+    let rows = crossterm::terminal::size().map_or(24, |(_, rows)| rows);
+    let terminal = new_terminal(viewport_height(rows))?;
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
     Ok(terminal)
 }
 
-/// How tall the live area is: enough for a results table, a card and the prompt, while leaving
-/// room on screen for the transcript that has scrolled above it.
-fn viewport_height() -> u16 {
-    let rows = crossterm::terminal::size().map_or(24, |(_, rows)| rows);
-    rows.saturating_sub(8)
-        .clamp(14, 34)
-        .min(rows.saturating_sub(1))
+/// Build a terminal whose inline viewport is `height` rows tall.
+///
+/// Rebuilt rather than resized when the window changes: an inline viewport's height is fixed when
+/// the terminal is constructed, and `autoresize` only moves it, never re-sizes it.
+pub fn new_terminal(height: u16) -> std::io::Result<ratatui::DefaultTerminal> {
+    ratatui::try_init_with_options(ratatui::TerminalOptions {
+        viewport: ratatui::Viewport::Inline(height),
+    })
+}
+
+/// How tall the live area should be on a terminal of `rows` rows: enough for a results table, a
+/// card and the prompt, while leaving room on screen for the transcript scrolled above it.
+///
+/// Never taller than the window — an inline viewport that does not fit has nowhere to render.
+#[must_use]
+pub fn viewport_height(rows: u16) -> u16 {
+    let leaving_room = rows.saturating_sub(8).min(34);
+    leaving_room.clamp(1, rows.saturating_sub(1).max(1))
 }
 
 /// Put the terminal back exactly as it was found. Safe to call more than once.
