@@ -13,24 +13,6 @@ use crate::theme;
 const INDENT: &str = "  ";
 
 /// Draw the scrollback.
-pub fn draw_live(frame: &mut Frame<'_>, area: Rect, state: &AppState, tick: usize) {
-    if area.height == 0 {
-        return;
-    }
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    for turn in state.transcript.live() {
-        lines.extend(render_turn(turn, area.width, tick));
-    }
-    // Only the tail fits; the rest has either already scrolled past or is about to be printed.
-    let height = area.height as usize;
-    let start = lines.len().saturating_sub(height);
-    frame.render_widget(
-        ratatui::widgets::Paragraph::new(lines[start..].to_vec()),
-        area,
-    );
-}
-
-#[allow(dead_code, reason = "kept for the full-screen fallback and its tests")]
 pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &AppState, tick: usize) {
     let block = Block::default()
         .borders(Borders::ALL)

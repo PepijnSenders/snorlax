@@ -20,20 +20,8 @@ use crate::app::{AppState, Overlay};
 use crate::keymap;
 use crate::theme;
 
-/// Rows kept for turns still in motion — a spinner, a streaming answer. Everything settled has
-/// already been printed into the terminal's scrollback, above the viewport.
-const MIN_TRANSCRIPT: u16 = 2;
-
-/// Rows the turns still in motion need — a spinner, a streaming answer.
-fn live_height(state: &AppState, width: u16) -> u16 {
-    let lines: usize = state
-        .transcript
-        .live()
-        .iter()
-        .map(|turn| transcript::render_turn(turn, width, 0).len())
-        .sum();
-    u16::try_from(lines).unwrap_or(u16::MAX).min(8)
-}
+/// Rows the transcript never gives up, no matter what else wants space.
+const MIN_TRANSCRIPT: u16 = 3;
 
 /// Paint one frame.
 pub fn draw(frame: &mut Frame<'_>, state: &AppState) {
@@ -50,9 +38,6 @@ pub fn draw(frame: &mut Frame<'_>, state: &AppState) {
     let results_height =
         results_height(state, area).min(budget.saturating_sub(prompt_height + card_height));
 
-    // Everything is packed against the top and any slack falls to a filler underneath, so the
-    // prompt sits directly below the conversation the way a shell does. Stretching a pane instead
-    // would open a blank hole in the middle of the session whenever the content is short.
     let [
         status_area,
         transcript_area,
@@ -60,20 +45,18 @@ pub fn draw(frame: &mut Frame<'_>, state: &AppState) {
         card_area,
         prompt_area,
         keybar_area,
-        _filler,
     ] = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(live_height(state, area.width).min(area.height)),
+        Constraint::Min(MIN_TRANSCRIPT),
         Constraint::Length(results_height),
         Constraint::Length(card_height),
         Constraint::Length(prompt_height),
         Constraint::Length(1),
-        Constraint::Min(0),
     ])
     .areas(area);
 
     status::draw(frame, status_area, state);
-    transcript::draw_live(frame, transcript_area, state, state.tick);
+    transcript::draw(frame, transcript_area, state, state.tick);
     if results_height > 0 {
         results::draw(frame, results_area, state);
     }
@@ -198,33 +181,8 @@ mod tests {
         let text = render(&state());
         assert!(text.contains("snorlax"), "{text}");
         assert!(text.contains("READ-ONLY"), "{text}");
+        assert!(text.contains("session"), "{text}");
         assert!(text.contains("claude-sonnet-5"), "{text}");
-        // The prompt and keybar are the rest of the viewport; the transcript is not drawn here at
-        // all any more — settled turns are printed into the terminal's scrollback instead.
-        assert!(text.contains("ask about your database"), "{text}");
-        assert!(text.contains("ctrl+c"), "{text}");
-    }
-
-    #[test]
-    fn only_unsettled_turns_are_drawn_in_the_viewport() {
-        use crate::app::Turn;
-
-        let mut state = state();
-        state.transcript.push(Turn::Info("already printed".into()));
-        state.transcript.push(Turn::Tool {
-            summary: "still running".into(),
-            done: false,
-            ok: true,
-        });
-        // What `flush_transcript` would have handed to the scrollback by now.
-        state.transcript.flushed = 1;
-
-        let text = render(&state);
-        assert!(text.contains("still running"), "{text}");
-        assert!(
-            !text.contains("already printed"),
-            "a flushed turn must not be drawn twice: {text}"
-        );
     }
 
     #[test]

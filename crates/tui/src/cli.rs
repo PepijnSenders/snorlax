@@ -204,15 +204,6 @@ pub fn run() -> Result<(), StartupError> {
         // restore is chained by `AppState::update`, and each step lands in the transcript.
         bridge.dispatch(AppCommand::Connect { dsn });
         let outcome = crate::bridge::run_loop(&mut terminal, &mut state, &mut bridge).await;
-        // Leave the session on screen and put the shell prompt underneath it. The conversation
-        // above is ordinary terminal output by now, so it stays scrollable and selectable after
-        // snorlax is gone — which is the whole point of rendering inline.
-        let bottom = terminal.get_frame().area().bottom();
-        let _ = crossterm::execute!(
-            std::io::stdout(),
-            crossterm::cursor::MoveTo(0, bottom),
-            crossterm::style::Print("\n")
-        );
         restore_terminal();
         outcome
     })?;
@@ -264,51 +255,16 @@ fn start_logging() {
     let _ = log::init(&current, level);
 }
 
-/// Set up an inline viewport, deliberately *not* the alternate screen.
-///
-/// The alternate screen makes the whole session a widget: selecting a row with the mouse hands
-/// back box-drawing characters and padding, and nothing survives the app exiting. Rendering
-/// inline instead lets settled transcript lines become ordinary terminal output above the live
-/// area — so the terminal's own selection, scrollback and copy all work on them, and the session
-/// is still there afterwards.
 fn init_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
-    let rows = crossterm::terminal::size().map_or(24, |(_, rows)| rows);
-    let terminal = new_terminal(viewport_height(rows))?;
+    let terminal = ratatui::try_init()?;
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
     Ok(terminal)
 }
 
-/// Build a terminal whose inline viewport is `height` rows tall.
-///
-/// Rebuilt rather than resized when the window changes: an inline viewport's height is fixed when
-/// the terminal is constructed, and `autoresize` only moves it, never re-sizes it.
-pub fn new_terminal(height: u16) -> std::io::Result<ratatui::DefaultTerminal> {
-    ratatui::try_init_with_options(ratatui::TerminalOptions {
-        viewport: ratatui::Viewport::Inline(height),
-    })
-}
-
-/// How tall the live area should be on a terminal of `rows` rows: enough for a results table, a
-/// card and the prompt, while leaving room on screen for the transcript scrolled above it.
-///
-/// Never taller than the window — an inline viewport that does not fit has nowhere to render.
-#[must_use]
-pub fn viewport_height(rows: u16) -> u16 {
-    let leaving_room = rows.saturating_sub(8).min(34);
-    leaving_room.clamp(1, rows.saturating_sub(1).max(1))
-}
-
 /// Put the terminal back exactly as it was found. Safe to call more than once.
 fn restore_terminal() {
-    let _ = crossterm::execute!(
-        std::io::stdout(),
-        crossterm::event::DisableBracketedPaste,
-        crossterm::cursor::Show
-    );
-    // Deliberately not `ratatui::restore()`: it leaves the alternate screen, and this app never
-    // entered it. On a terminal that has one, that restores the cursor position saved before the
-    // session — dropping the shell prompt back into the middle of the conversation.
-    let _ = crossterm::terminal::disable_raw_mode();
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
+    ratatui::restore();
 }
 
 /// Restore the terminal before a panic prints, so the backtrace is readable and the shell is
