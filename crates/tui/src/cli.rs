@@ -204,6 +204,15 @@ pub fn run() -> Result<(), StartupError> {
         // restore is chained by `AppState::update`, and each step lands in the transcript.
         bridge.dispatch(AppCommand::Connect { dsn });
         let outcome = crate::bridge::run_loop(&mut terminal, &mut state, &mut bridge).await;
+        // Leave the session on screen and put the shell prompt underneath it. The conversation
+        // above is ordinary terminal output by now, so it stays scrollable and selectable after
+        // snorlax is gone — which is the whole point of rendering inline.
+        let bottom = terminal.get_frame().area().bottom();
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::cursor::MoveTo(0, bottom),
+            crossterm::style::Print("\n")
+        );
         restore_terminal();
         outcome
     })?;
@@ -255,16 +264,42 @@ fn start_logging() {
     let _ = log::init(&current, level);
 }
 
+/// Set up an inline viewport, deliberately *not* the alternate screen.
+///
+/// The alternate screen makes the whole session a widget: selecting a row with the mouse hands
+/// back box-drawing characters and padding, and nothing survives the app exiting. Rendering
+/// inline instead lets settled transcript lines become ordinary terminal output above the live
+/// area — so the terminal's own selection, scrollback and copy all work on them, and the session
+/// is still there afterwards.
 fn init_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
-    let terminal = ratatui::try_init()?;
+    let height = viewport_height();
+    let terminal = ratatui::try_init_with_options(ratatui::TerminalOptions {
+        viewport: ratatui::Viewport::Inline(height),
+    })?;
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
     Ok(terminal)
 }
 
+/// How tall the live area is: enough for a results table, a card and the prompt, while leaving
+/// room on screen for the transcript that has scrolled above it.
+fn viewport_height() -> u16 {
+    let rows = crossterm::terminal::size().map_or(24, |(_, rows)| rows);
+    rows.saturating_sub(8)
+        .clamp(14, 34)
+        .min(rows.saturating_sub(1))
+}
+
 /// Put the terminal back exactly as it was found. Safe to call more than once.
 fn restore_terminal() {
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
-    ratatui::restore();
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::DisableBracketedPaste,
+        crossterm::cursor::Show
+    );
+    // Deliberately not `ratatui::restore()`: it leaves the alternate screen, and this app never
+    // entered it. On a terminal that has one, that restores the cursor position saved before the
+    // session — dropping the shell prompt back into the middle of the conversation.
+    let _ = crossterm::terminal::disable_raw_mode();
 }
 
 /// Restore the terminal before a panic prints, so the backtrace is readable and the shell is

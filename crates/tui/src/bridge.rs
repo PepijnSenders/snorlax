@@ -730,6 +730,46 @@ async fn search_history(shared: &Arc<Shared>, query: HistoryQuery) {
 }
 
 /// Copy through OSC 52, which works over ssh and needs no clipboard crate.
+/// Print settled transcript turns above the viewport, into the terminal's own scrollback.
+///
+/// This is what makes the conversation selectable with the mouse: once printed, those lines are
+/// ordinary terminal output, not a widget being redrawn.
+fn flush_transcript(
+    terminal: &mut ratatui::DefaultTerminal,
+    state: &mut AppState,
+) -> std::io::Result<()> {
+    let width = terminal.size()?.width;
+    let ready = state.transcript.ready_to_flush();
+    if ready.is_empty() {
+        return Ok(());
+    }
+
+    let mut lines: Vec<ratatui::text::Line<'static>> = Vec::new();
+    for turn in ready {
+        lines.extend(crate::ui::transcript::render_turn(turn, width, 0));
+    }
+    let count = ready.len();
+
+    // `insert_before` wants the block's height up front, and refuses one taller than the screen.
+    let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let max = terminal.size()?.height.saturating_sub(1).max(1);
+    for chunk in lines.chunks(max as usize) {
+        let chunk: Vec<_> = chunk.to_vec();
+        let chunk_height = u16::try_from(chunk.len()).unwrap_or(max).min(max);
+        terminal.insert_before(chunk_height, |buf| {
+            ratatui::widgets::Widget::render(
+                ratatui::widgets::Paragraph::new(chunk),
+                buf.area,
+                buf,
+            );
+        })?;
+    }
+    let _ = height;
+
+    state.transcript.flushed += count;
+    Ok(())
+}
+
 /// One-line form of a `Debug` rendering: result sets and schema digests are far too big to log
 /// whole, and the discriminant plus a little context is what makes the log readable.
 fn summarize(debug: &str) -> String {
@@ -852,6 +892,7 @@ pub async fn run_loop(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        flush_transcript(terminal, state)?;
         terminal.draw(|frame| crate::ui::draw(frame, state))?;
 
         let event = tokio::select! {

@@ -1275,9 +1275,35 @@ pub struct Transcript {
     pub turns: Vec<Turn>,
     /// Scroll offset in lines from the bottom.
     pub scroll: usize,
+    /// How many turns have been printed into the terminal's scrollback.
+    ///
+    /// Everything below this index is ordinary terminal output: the user's own mouse selection,
+    /// scrollback and copy work on it, which no widget can offer. Only turns still moving — a
+    /// spinner, a streaming answer — are drawn live, and they flush once they settle.
+    pub flushed: usize,
 }
 
 impl Transcript {
+    /// Turns that have settled and can be handed to the terminal's scrollback.
+    ///
+    /// Stops at the first turn still in motion so the printed order never diverges from the order
+    /// they happened in: a spinner two turns back holds the ones after it until it resolves.
+    #[must_use]
+    pub fn ready_to_flush(&self) -> &[Turn] {
+        let end = self.turns[self.flushed..]
+            .iter()
+            .position(|turn| !turn.is_settled())
+            .map_or(self.turns.len(), |offset| self.flushed + offset);
+        &self.turns[self.flushed..end]
+    }
+
+    /// Turns still drawn live, because they have not settled yet.
+    #[must_use]
+    pub fn live(&self) -> &[Turn] {
+        let start = (self.flushed + self.ready_to_flush().len()).min(self.turns.len());
+        &self.turns[start..]
+    }
+
     /// Append a line.
     pub fn push(&mut self, turn: Turn) {
         self.turns.push(turn);
@@ -1351,6 +1377,20 @@ pub enum Turn {
     Error(String),
     /// A policy refusal.
     Refused(String),
+}
+
+impl Turn {
+    /// True when this turn will not change again, so it can be printed once and forgotten.
+    #[must_use]
+    pub const fn is_settled(&self) -> bool {
+        match self {
+            // A spinner still turning, and the placeholder shown while the model is generating,
+            // are both replaced in place.
+            Turn::Tool { done, .. } => *done,
+            Turn::Thinking(_) => false,
+            _ => true,
+        }
+    }
 }
 
 /// The results pane.

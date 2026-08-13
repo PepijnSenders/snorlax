@@ -20,8 +20,9 @@ use crate::app::{AppState, Overlay};
 use crate::keymap;
 use crate::theme;
 
-/// Rows the transcript never gives up, no matter what else wants space.
-const MIN_TRANSCRIPT: u16 = 3;
+/// Rows kept for turns still in motion — a spinner, a streaming answer. Everything settled has
+/// already been printed into the terminal's scrollback, above the viewport.
+const MIN_TRANSCRIPT: u16 = 2;
 
 /// Paint one frame.
 pub fn draw(frame: &mut Frame<'_>, state: &AppState) {
@@ -56,7 +57,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &AppState) {
     .areas(area);
 
     status::draw(frame, status_area, state);
-    transcript::draw(frame, transcript_area, state, state.tick);
+    transcript::draw_live(frame, transcript_area, state, state.tick);
     if results_height > 0 {
         results::draw(frame, results_area, state);
     }
@@ -181,8 +182,33 @@ mod tests {
         let text = render(&state());
         assert!(text.contains("snorlax"), "{text}");
         assert!(text.contains("READ-ONLY"), "{text}");
-        assert!(text.contains("session"), "{text}");
         assert!(text.contains("claude-sonnet-5"), "{text}");
+        // The prompt and keybar are the rest of the viewport; the transcript is not drawn here at
+        // all any more — settled turns are printed into the terminal's scrollback instead.
+        assert!(text.contains("ask about your database"), "{text}");
+        assert!(text.contains("ctrl+c"), "{text}");
+    }
+
+    #[test]
+    fn only_unsettled_turns_are_drawn_in_the_viewport() {
+        use crate::app::Turn;
+
+        let mut state = state();
+        state.transcript.push(Turn::Info("already printed".into()));
+        state.transcript.push(Turn::Tool {
+            summary: "still running".into(),
+            done: false,
+            ok: true,
+        });
+        // What `flush_transcript` would have handed to the scrollback by now.
+        state.transcript.flushed = 1;
+
+        let text = render(&state);
+        assert!(text.contains("still running"), "{text}");
+        assert!(
+            !text.contains("already printed"),
+            "a flushed turn must not be drawn twice: {text}"
+        );
     }
 
     #[test]
