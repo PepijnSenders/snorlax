@@ -106,10 +106,7 @@ mod tests {
 
         invalidate(dir.path(), "dev").expect("first remove");
         invalidate(dir.path(), "dev").expect("second remove is a no-op, not NotFound");
-        assert_eq!(
-            load(dir.path(), "dev", &SchemaHash("abc123".into())),
-            None
-        );
+        assert_eq!(load(dir.path(), "dev", &SchemaHash("abc123".into())), None);
     }
 
     /// Minimal temp-dir helper so the test doesn't need a `tempfile` dev-dependency.
