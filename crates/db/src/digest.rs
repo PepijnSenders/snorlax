@@ -58,6 +58,19 @@ pub fn build_digest(profile: &str, hash: SchemaHash, catalog: &RawCatalog) -> Sc
         }
     }
 
+    // `pg_stats` is keyed by name rather than oid, which is why this map is not keyed like the
+    // others.
+    let null_fracs: HashMap<(&str, &str, &str), u16> = catalog
+        .stats
+        .iter()
+        .map(|s| {
+            (
+                (s.schema.as_str(), s.table.as_str(), s.column.as_str()),
+                s.null_permille,
+            )
+        })
+        .collect();
+
     let tables = catalog
         .relations
         .iter()
@@ -116,6 +129,13 @@ pub fn build_digest(profile: &str, hash: SchemaHash, catalog: &RawCatalog) -> Sc
                     comment: column_comments
                         .get(&(relation.oid, column.ordinal))
                         .map(|s| (*s).to_string()),
+                    null_permille: null_fracs
+                        .get(&(
+                            relation.schema.as_str(),
+                            relation.name.as_str(),
+                            column.name.as_str(),
+                        ))
+                        .copied(),
                 })
                 .collect();
 
@@ -252,6 +272,13 @@ fn render_column(column: &ColumnDigest) -> String {
         s.push('=');
         s.push_str(default);
     }
+    // Worth the handful of bytes: grouping or filtering on an empty column produces a
+    // syntactically perfect query and a meaningless answer.
+    if column.is_always_null() {
+        s.push_str(" ⌀always-null");
+    } else if column.is_mostly_null() {
+        s.push_str(" ⌀mostly-null");
+    }
     s
 }
 
@@ -350,7 +377,7 @@ mod tests {
         let expected = "\
 -- dev/appdb · 2 tables · hash 9f3a41c2
 organizations ≈1.2k rows
-  id uuid PK · name text · slug text UQ · created_at tstz=now()
+  id uuid PK · name text · slug text UQ ⌀always-null · created_at tstz=now()
 account_settings ≈1.2k rows
   organization_id uuid PK→organizations.id · tracking_enabled bool=f
 enum session_status(active|idle|archived)
@@ -487,6 +514,14 @@ enum session_status(active|idle|archived)
             ],
             enums: vec![snorlax_core_test_enum()],
             comments: vec![],
+            // `slug` is empty in every row: the digest must say so, because the schema alone
+            // makes it look like a perfectly good column to group by.
+            stats: vec![crate::introspect::RawColumnStat {
+                schema: "public".into(),
+                table: "organizations".into(),
+                column: "slug".into(),
+                null_permille: 1000,
+            }],
         }
     }
 

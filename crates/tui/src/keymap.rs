@@ -54,6 +54,11 @@ fn global(state: &mut AppState, key: KeyPress) -> Option<Vec<AppCommand>> {
         (KeyCode::Char('r'), KeyMods { ctrl: true, .. }) if !guarded && !in_history => {
             Some(state.open_history())
         }
+        (KeyCode::Char('f'), KeyMods { ctrl: true, .. })
+            if !guarded && state.suggestion.is_some() =>
+        {
+            Some(state.accept_suggestion())
+        }
         (KeyCode::Char('s'), KeyMods { ctrl: true, .. }) if !guarded && !in_history => {
             state.transcript.push(Turn::Tool {
                 summary: "schema sync — forced rebuild".to_string(),

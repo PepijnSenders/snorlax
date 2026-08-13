@@ -71,6 +71,35 @@ impl PromptContext {
     }
 }
 
+/// The user message for a post-result check.
+///
+/// Framed as a question about a result already on screen, so it lands in the same contract the
+/// parser already understands: an `answer` when the result stands, a `query` when a different
+/// statement would genuinely answer the question better. The rows themselves reach the model
+/// through `PromptContext::current_results`, like any other on-screen result.
+#[must_use]
+pub fn reflection_message(prompt: &str, sql: &str) -> String {
+    format!(
+        "This is a review step, not a new request from the user.\n\n\
+         They asked: {prompt}\n\n\
+         I ran:\n{sql}\n\n\
+         The result is on screen (see the context above).\n\n\
+         Does that result actually answer what they asked?\n\n\
+         Never assert that a column is empty unless you have checked. A result with no rows says \
+         nothing about which columns hold data — the filter simply matched nothing, which is very \
+         often the honest answer (there really are no commits from that year). The digest marks \
+         genuinely empty columns ⌀always-null; anything not marked has data. If you need to know \
+         more, call sample_rows or run a count through explain before claiming anything.\n\n\
+         If the result answers the question — including when the honest answer is that nothing \
+         matched — reply with an `answer` plan whose text is exactly OK, nothing else. Only when \
+         a different statement would genuinely answer it better, reply with a `query` plan for \
+         that statement and put the reason in its explanation, phrased for the user in one \
+         sentence (for example: \"author_name is null for every commit; owner_user_id \
+         identifies the committer\"). Do not suggest cosmetic rewrites, and do not invent a \
+         problem to justify a suggestion."
+    )
+}
+
 /// The invariant part of the system prompt: role, safety rules, and the exact output contract the
 /// parser expects.
 pub const SYSTEM_RULES: &str = "\
@@ -88,6 +117,10 @@ own; the app refuses a batch that is not entirely read-only.
 - Never propose SET, BEGIN/COMMIT/ROLLBACK, GRANT/REVOKE or COPY: the app refuses them.
 - Prefer a WHERE clause on every UPDATE and DELETE. An unbounded one is refused by the app.
 - Use the tools when the compact schema digest is not enough. They are read-only.
+- A column marked ⌀always-null holds no data in any row, and ⌀mostly-null in almost none. Never \
+group, filter or order by one — the query will look right and answer nothing. Find the column \
+that actually carries the information (an id, an email, an owner) and use that instead, saying \
+which you chose.
 - For writes, fill in expected_rowcount and inverse_sql whenever you can; the app rolls the \
 transaction back when the real rowcount disagrees.
 

@@ -38,6 +38,21 @@ pub struct RawCatalog {
     pub enums: Vec<RawEnum>,
     /// `COMMENT ON` texts, keyed by object.
     pub comments: Vec<RawComment>,
+    /// Planner statistics worth showing the model — currently how empty each column is.
+    pub stats: Vec<RawColumnStat>,
+}
+
+/// One column's `pg_stats` row, for the parts of it a query author would care about.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RawColumnStat {
+    /// Schema of the table.
+    pub schema: String,
+    /// Table name.
+    pub table: String,
+    /// Column name.
+    pub column: String,
+    /// Rows per thousand where the column is NULL.
+    pub null_permille: u16,
 }
 
 /// A relation as `pg_class` sees it.
@@ -195,9 +210,17 @@ pub async fn catalog_hash(conn: &Connection) -> Result<SchemaHash, DbError> {
         .unwrap_or_default();
 
     let mut hasher = Sha256::new();
+    // Mixed in so upgrading snorlax invalidates every cached digest. Without it a database whose
+    // schema has not changed keeps serving a digest built by the old code, and new information
+    // (the always-null markers, say) silently never appears. Bump on any digest format change.
+    hasher.update(DIGEST_FORMAT_VERSION.to_le_bytes());
     hasher.update(text.as_bytes());
     Ok(SchemaHash(format!("{:x}", hasher.finalize())))
 }
+
+/// Version of the digest format, mixed into [`catalog_hash`]. Bump whenever the digest gains or
+/// changes a field, so caches from an older snorlax are rebuilt rather than reused.
+pub const DIGEST_FORMAT_VERSION: u32 = 2;
 
 /// Run the full describe pass.
 pub async fn load_catalog(conn: &Connection) -> Result<RawCatalog, DbError> {
@@ -208,6 +231,7 @@ pub async fn load_catalog(conn: &Connection) -> Result<RawCatalog, DbError> {
     let indexes = load_indexes(conn).await?;
     let enums = load_enums(conn).await?;
     let comments = load_comments(conn).await?;
+    let stats = load_column_stats(conn).await?;
 
     Ok(RawCatalog {
         database,
@@ -217,6 +241,7 @@ pub async fn load_catalog(conn: &Connection) -> Result<RawCatalog, DbError> {
         indexes,
         enums,
         comments,
+        stats,
     })
 }
 
@@ -386,6 +411,33 @@ async fn load_enums(conn: &Connection) -> Result<Vec<RawEnum>, DbError> {
                 schema: cell(&row, 0)?,
                 name: cell(&row, 1)?,
                 values: split_list(row.get(2).cloned().flatten()),
+            })
+        })
+        .collect()
+}
+
+/// Read `pg_stats.null_frac` for every column of interest.
+///
+/// Only populated for tables that have been analyzed; a table autovacuum has not reached yet
+/// simply produces no rows, and the digest then says nothing about emptiness rather than guessing.
+async fn load_column_stats(conn: &Connection) -> Result<Vec<RawColumnStat>, DbError> {
+    let sql = format!(
+        "SELECT schemaname, tablename, attname, round(null_frac * 1000)::int::text
+         FROM pg_stats
+         WHERE schemaname NOT IN ({EXCLUDED_SCHEMAS}) AND null_frac > 0"
+    );
+    let outcome = conn.simple(&sql).await?;
+    outcome
+        .rows
+        .into_iter()
+        .map(|row| {
+            Ok(RawColumnStat {
+                schema: cell(&row, 0)?,
+                table: cell(&row, 1)?,
+                column: cell(&row, 2)?,
+                null_permille: cell(&row, 3)?
+                    .parse()
+                    .map_err(parse_err("stats null_frac"))?,
             })
         })
         .collect()

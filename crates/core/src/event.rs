@@ -129,6 +129,15 @@ pub enum AppEvent {
         /// Columns, rows, timing.
         result: Box<ResultSet>,
     },
+    /// The model looked at a suspicious result and reported back.
+    ReflectionReady {
+        /// Which request the reflection belongs to.
+        request_id: RequestId,
+        /// One line on what looks wrong.
+        note: String,
+        /// A better statement, when the model could name one.
+        suggestion: Option<String>,
+    },
     /// A lazily paged-in slice of additional rows.
     QueryPage {
         /// Which request.
@@ -201,6 +210,21 @@ pub enum AppCommand {
     },
     /// Send a prompt to the model and run the tool loop.
     SubmitPrompt(Box<PromptRequest>),
+    /// Ask the model to look at a result that came back suspicious and say whether the question
+    /// was actually answered.
+    ///
+    /// Dispatched only when a local heuristic flags the result (no rows, or a column that is null
+    /// in every row), so an ordinary answer costs no extra round trip.
+    Reflect {
+        /// Correlates the resulting events.
+        request_id: RequestId,
+        /// What the user originally asked.
+        prompt: String,
+        /// The statement that produced the result.
+        sql: String,
+        /// The result, capped like any other context.
+        result: Box<ResultSet>,
+    },
     /// Abandon whatever is in flight for this request: the LLM turn if one is streaming, and the
     /// statement on the wire if one is running (a Postgres `CancelRequest`, not just a dropped
     /// wait).

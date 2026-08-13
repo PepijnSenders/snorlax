@@ -179,6 +179,16 @@ impl Bridge {
             AppCommand::SubmitPrompt(request) => {
                 tokio::spawn(async move { submit_prompt(&shared, *request).await });
             }
+            AppCommand::Reflect {
+                request_id,
+                prompt,
+                sql,
+                result,
+            } => {
+                tokio::spawn(async move {
+                    reflect(&shared, request_id, &prompt, &sql, *result).await;
+                });
+            }
             AppCommand::Cancel(_) => {
                 let cancel = shared
                     .cancel
@@ -526,6 +536,82 @@ async fn restore_context(shared: &Arc<Shared>, limit: usize) {
 }
 
 /// Run one prompt turn: build the context, start the tool loop, relay its updates.
+/// Ask the model whether a suspicious result actually answered the question.
+///
+/// Deliberately quieter than a normal turn: no `LlmStarted`, no deltas streaming into a card, and
+/// no cancel slot — this runs after the user already has their answer, and must not look like new
+/// work in flight. Any failure is swallowed; an unavailable second opinion is not an error worth
+/// interrupting them with.
+async fn reflect(
+    shared: &Arc<Shared>,
+    request_id: snorlax_core::RequestId,
+    prompt: &str,
+    sql: &str,
+    result: snorlax_core::ResultSet,
+) {
+    // Every exit path has to report something: the transcript is already showing a spinner for
+    // this, and a silent return leaves it turning forever.
+    let quiet = |shared: &Arc<Shared>| {
+        shared.send(AppEvent::ReflectionReady {
+            request_id,
+            note: String::new(),
+            suggestion: None,
+        });
+    };
+
+    let Ok(conn) = shared.connection().await else {
+        quiet(shared);
+        return;
+    };
+    let context = snorlax_llm::prompt::PromptContext {
+        prompt: snorlax_llm::prompt::reflection_message(prompt, sql),
+        schema_digest: shared.digest_text.read().await.clone(),
+        recent_history: Vec::new(),
+        current_results: Some(result),
+        selection: None,
+        policy: shared.policy.read().await.clone(),
+    };
+    let tools =
+        crate::wiring::tool_context(conn, Arc::clone(&shared.store), shared.profile.clone());
+
+    let client = shared.llm.read().await.clone();
+    let Ok(mut turn) = client.start_turn(context, tools).await else {
+        quiet(shared);
+        return;
+    };
+
+    while let Some(update) = turn.updates.recv().await {
+        match update {
+            TurnUpdate::Plan(plan) => {
+                let (note, suggestion) = match *plan {
+                    snorlax_core::QueryPlan::Answer(answer) => (answer.text, None),
+                    snorlax_core::QueryPlan::Query(proposal) => {
+                        (proposal.explanation.clone(), Some(proposal.sql))
+                    }
+                };
+                // "OK" is the contract's way of saying the result stands: report nothing, but
+                // still close the spinner the transcript is showing.
+                let stands = suggestion.is_none()
+                    && note.trim().trim_end_matches('.').eq_ignore_ascii_case("ok");
+                shared.send(AppEvent::ReflectionReady {
+                    request_id,
+                    note: if stands { String::new() } else { note },
+                    suggestion,
+                });
+                return;
+            }
+            TurnUpdate::Failed(message) => {
+                log::debug("reflect", format!("gave up: {message}"));
+                quiet(shared);
+                return;
+            }
+            _ => {}
+        }
+    }
+    // The channel closed without a plan — cancelled, or nothing usable came back.
+    quiet(shared);
+}
+
 async fn submit_prompt(shared: &Arc<Shared>, request: snorlax_core::PromptRequest) {
     let request_id = request.request_id;
     let conn = match shared.connection().await {

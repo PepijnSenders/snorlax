@@ -77,6 +77,8 @@ pub struct AppState {
     pub editor: Option<EditorTarget>,
     /// SQL kept as context by `r` (refine prompt).
     pub refine_sql: Option<String>,
+    /// A statement the post-result check proposed, waiting for `ctrl+f`.
+    pub suggestion: Option<QueryProposal>,
     /// Prompts this profile has seen, oldest first — restored history plus this session's, for
     /// `↑` recall in the prompt bar.
     pub prompt_history: Vec<String>,
@@ -90,6 +92,27 @@ pub struct AppState {
     pub startup_done: bool,
     /// Ticks left before `quit_armed` decays.
     quit_ticks: usize,
+}
+
+/// Whether a result is worth a second opinion.
+///
+/// Two cheap signals, both of which produced real confusion: nothing came back at all, or a
+/// column is null in every single row — which is what a `GROUP BY` on an empty column looks like
+/// from the outside. Anything else is left alone; the check costs an LLM round trip.
+#[must_use]
+pub fn looks_unhelpful(result: &ResultSet) -> bool {
+    if result.columns.is_empty() {
+        return false;
+    }
+    if result.rows.is_empty() {
+        return true;
+    }
+    (0..result.columns.len()).any(|col| {
+        result
+            .rows
+            .iter()
+            .all(|row| row.cells.get(col).is_none_or(Option::is_none))
+    })
 }
 
 /// Counts from the last successful schema sync, for the status bar and the startup screen.
@@ -151,6 +174,7 @@ impl AppState {
             pending: None,
             editor: None,
             refine_sql: None,
+            suggestion: None,
             prompt_history: Vec::new(),
             recall: None,
             draft: String::new(),
@@ -436,10 +460,44 @@ impl AppState {
                     return Vec::new();
                 }
                 self.inflight = None;
-                self.record(HistoryOutcome::Ok {
+                // Before `record`, which consumes the pending turn this needs for the prompt.
+                let mut commands = self.maybe_reflect(request_id);
+                commands.extend(self.record(HistoryOutcome::Ok {
                     rows,
                     duration_ms: elapsed,
-                })
+                }));
+                commands
+            }
+            AppEvent::ReflectionReady {
+                note,
+                suggestion,
+                request_id,
+            } => {
+                // Stale by the time it landed: the user has moved on, so stay quiet.
+                if self.table.request_id != request_id {
+                    self.transcript.finish_tool(true);
+                    return Vec::new();
+                }
+                self.transcript.finish_tool(true);
+                // An empty note means the result stood up; the closed spinner is the whole report.
+                if note.trim().is_empty() && suggestion.is_none() {
+                    return Vec::new();
+                }
+                if !note.trim().is_empty() {
+                    self.transcript.push(Turn::Info(note));
+                }
+                if let Some(sql) = suggestion {
+                    let proposal = QueryProposal::from_sql(sql);
+                    self.transcript.push(Turn::Sql {
+                        sql: proposal.sql.clone(),
+                        classification: proposal.verified_classification(),
+                        expanded: false,
+                    });
+                    self.transcript
+                        .push(Turn::Info("ctrl+f to run this instead".to_string()));
+                    self.suggestion = Some(proposal);
+                }
+                Vec::new()
             }
             AppEvent::QueryPage {
                 request_id,
@@ -605,6 +663,8 @@ impl AppState {
         // question, and a shell does not filter its history either.
         self.remember_prompt(text.clone());
         self.end_recall();
+        // Whatever was suggested was about the previous result; asking something new retires it.
+        self.suggestion = None;
 
         if let Some(parsed) = crate::slash::parse(&text) {
             return match parsed {
@@ -640,6 +700,55 @@ impl AppState {
             selection,
             result_context: self.table.result().cloned().map(Box::new),
         }))]
+    }
+
+    /// Ask for a second opinion when the result looks like it did not answer the question.
+    ///
+    /// Gated locally so the extra round trip is rare: a result with rows, none of whose columns
+    /// are entirely empty, is taken at face value.
+    fn maybe_reflect(&mut self, request_id: RequestId) -> Vec<AppCommand> {
+        let Some(result) = self.table.result() else {
+            return Vec::new();
+        };
+        if !looks_unhelpful(result) {
+            return Vec::new();
+        }
+        let Some(pending) = &self.pending else {
+            return Vec::new();
+        };
+        let (Some(prompt), Some(sql)) = (pending.prompt.clone(), pending.sql.clone()) else {
+            return Vec::new();
+        };
+
+        self.transcript.push(Turn::Tool {
+            summary: "checking whether that answered the question".to_string(),
+            done: false,
+            ok: true,
+        });
+        vec![AppCommand::Reflect {
+            request_id,
+            prompt,
+            sql,
+            result: Box::new(result.clone()),
+        }]
+    }
+
+    /// Take the suggestion the post-result check offered (`ctrl+f`).
+    ///
+    /// Routed through the normal gate, so a suggested statement confirms exactly like one the
+    /// user asked for.
+    pub(crate) fn accept_suggestion(&mut self) -> Vec<AppCommand> {
+        let Some(proposal) = self.suggestion.take() else {
+            return Vec::new();
+        };
+        self.transcript
+            .push(Turn::Prompt("(suggested follow-up)".to_string()));
+        self.pending = Some(PendingTurn {
+            prompt: Some("(suggested follow-up)".to_string()),
+            sql: Some(proposal.sql.clone()),
+            classification: proposal.verified_classification(),
+        });
+        self.gate_proposal(proposal)
     }
 
     /// Add a prompt to the recall ring, collapsing an immediate repeat.
@@ -1584,6 +1693,73 @@ mod tests {
             "the next thing typed is a prompt, not a table command"
         );
         assert!(state.table.result().is_some(), "rows still loaded");
+    }
+
+    #[test]
+    fn an_all_null_column_looks_unhelpful_but_ordinary_results_do_not() {
+        // The real case: `GROUP BY author_name` where every author_name is null.
+        let collapsed = ResultSet {
+            columns: vec![
+                ColumnMeta::new("author_name", "text"),
+                ColumnMeta::new("commit_count", "int8"),
+            ],
+            rows: vec![Row::new(vec![None, Some("1842".into())])],
+            ..ResultSet::default()
+        };
+        assert!(looks_unhelpful(&collapsed));
+
+        let empty = ResultSet {
+            columns: vec![ColumnMeta::new("id", "int4")],
+            rows: vec![],
+            ..ResultSet::default()
+        };
+        assert!(looks_unhelpful(&empty), "no rows is the other signal");
+
+        // A null here and there is normal data, not a dead column.
+        let ordinary = ResultSet {
+            columns: vec![
+                ColumnMeta::new("id", "int4"),
+                ColumnMeta::new("name", "text"),
+            ],
+            rows: vec![
+                Row::new(vec![Some("1".into()), None]),
+                Row::new(vec![Some("2".into()), Some("beta".into())]),
+            ],
+            ..ResultSet::default()
+        };
+        assert!(!looks_unhelpful(&ordinary));
+    }
+
+    #[test]
+    fn a_suggestion_is_gated_like_any_other_statement() {
+        let mut state = state();
+        state.table.load(results(), RequestId(1));
+        state.update(AppEvent::ReflectionReady {
+            request_id: RequestId(1),
+            note: "author_name is null for every commit".into(),
+            suggestion: Some("select owner_user_id from commits".into()),
+        });
+        assert!(state.suggestion.is_some(), "held until ctrl+f");
+
+        let commands = state.accept_suggestion();
+        assert!(
+            matches!(state.overlay, Overlay::Confirm(_)),
+            "a suggestion still stops at the confirm card"
+        );
+        assert!(commands.is_empty(), "nothing runs before confirmation");
+        assert!(state.suggestion.is_none(), "consumed");
+    }
+
+    #[test]
+    fn a_stale_reflection_is_dropped() {
+        let mut state = state();
+        state.table.load(results(), RequestId(2));
+        state.update(AppEvent::ReflectionReady {
+            request_id: RequestId(1),
+            note: "about a result two questions ago".into(),
+            suggestion: Some("select 1".into()),
+        });
+        assert!(state.suggestion.is_none());
     }
 
     #[test]

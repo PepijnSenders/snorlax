@@ -78,6 +78,10 @@ pub struct LlmConfig {
     /// Fallback list for the `/model` popup when `GET /v1/models` is unavailable.
     pub models: Vec<String>,
     /// How many tool round-trips the agent loop may take before finalizing.
+    ///
+    /// The prompt asks the model to verify claims about the data rather than assert them, and
+    /// checking two or three columns against a schema it has not seen before genuinely costs
+    /// rounds — a budget tight enough to cut that short turns a good answer into an error.
     pub max_tool_rounds: u8,
 }
 
@@ -106,7 +110,7 @@ impl Default for LlmConfig {
             model: DEFAULT_MODEL.to_string(),
             max_tokens: 4096,
             models: Vec::new(),
-            max_tool_rounds: 6,
+            max_tool_rounds: 14,
         }
     }
 }

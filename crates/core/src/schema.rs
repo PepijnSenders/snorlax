@@ -159,6 +159,31 @@ pub struct ColumnDigest {
     pub references: Option<ColumnRef>,
     /// `COMMENT ON COLUMN`, when present.
     pub comment: Option<String>,
+    /// How many rows per thousand have this column NULL, from `pg_stats`. `None` when the table
+    /// has never been analyzed.
+    ///
+    /// Permille rather than a float so the digest stays comparable and hashable; the distinction
+    /// that matters is only ever "empty / nearly empty / has data".
+    ///
+    /// A column that is null in every row is indistinguishable from a useful one in the schema
+    /// alone — which is how a perfectly reasonable `GROUP BY author_name` collapses into a single
+    /// empty group. Surfacing it steers the model to a column that actually holds data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub null_permille: Option<u16>,
+}
+
+impl ColumnDigest {
+    /// True when `pg_stats` saw no non-null value at all.
+    #[must_use]
+    pub fn is_always_null(&self) -> bool {
+        self.null_permille.is_some_and(|p| p >= 999)
+    }
+
+    /// True when the column is mostly, but not entirely, empty.
+    #[must_use]
+    pub fn is_mostly_null(&self) -> bool {
+        self.null_permille.is_some_and(|p| (950..999).contains(&p))
+    }
 }
 
 /// A `schema.table.column` reference.
