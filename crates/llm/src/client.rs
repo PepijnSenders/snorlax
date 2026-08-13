@@ -1,6 +1,6 @@
 //! The cliproxyapi client and the agent tool loop.
 //!
-//! Contract (see SPEC): `POST {endpoint}` with `x-api-key` and `anthropic-version: 2023-06-01`,
+//! Contract: `POST {endpoint}` with `x-api-key` and `anthropic-version: 2023-06-01`,
 //! `"stream": true`, standard Anthropic `tools` array and `tool_result` continuation messages.
 
 use futures::StreamExt;

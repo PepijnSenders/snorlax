@@ -5,3 +5,15 @@
 # local scratch
 .env
 .DS_Store
+Thumbs.db
+
+# what a local run writes: logs, the history database, the yank buffer
+*.log
+*.db
+*.sqlite*
+yank.txt
+
+# editors
+.idea/
+.vscode/
+*.swp

@@ -1,4 +1,5 @@
-//! Poimandres, straight out of the mockup's CSS variables.
+//! The Poimandres palette, ported from its CSS variables — hence the `--terminal-*`
+//! names on the constants below.
 
 use ratatui::style::Color;
 
@@ -22,7 +23,7 @@ pub const ERROR: Color = Color::Rgb(0xd0, 0x67, 0x9d);
 pub const BORDER: Color = Color::Rgb(0x30, 0x34, 0x40);
 /// `--terminal-selection`, flattened: the background of the cursor row.
 pub const SELECTION: Color = Color::Rgb(0x2b, 0x2f, 0x3f);
-/// Function names in highlighted SQL (the mockup's `.sql .fn`).
+/// Function names in highlighted SQL.
 pub const SQL_FN: Color = Color::Rgb(0x91, 0xb4, 0xd5);
 
 /// Spinner frames for tool-call and streaming lines.
