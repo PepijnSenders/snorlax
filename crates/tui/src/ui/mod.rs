@@ -24,6 +24,17 @@ use crate::theme;
 /// already been printed into the terminal's scrollback, above the viewport.
 const MIN_TRANSCRIPT: u16 = 2;
 
+/// Rows the turns still in motion need — a spinner, a streaming answer.
+fn live_height(state: &AppState, width: u16) -> u16 {
+    let lines: usize = state
+        .transcript
+        .live()
+        .iter()
+        .map(|turn| transcript::render_turn(turn, width, 0).len())
+        .sum();
+    u16::try_from(lines).unwrap_or(u16::MAX).min(8)
+}
+
 /// Paint one frame.
 pub fn draw(frame: &mut Frame<'_>, state: &AppState) {
     let area = frame.area();
@@ -39,6 +50,9 @@ pub fn draw(frame: &mut Frame<'_>, state: &AppState) {
     let results_height =
         results_height(state, area).min(budget.saturating_sub(prompt_height + card_height));
 
+    // Everything is packed against the top and any slack falls to a filler underneath, so the
+    // prompt sits directly below the conversation the way a shell does. Stretching a pane instead
+    // would open a blank hole in the middle of the session whenever the content is short.
     let [
         status_area,
         transcript_area,
@@ -46,13 +60,15 @@ pub fn draw(frame: &mut Frame<'_>, state: &AppState) {
         card_area,
         prompt_area,
         keybar_area,
+        _filler,
     ] = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Min(MIN_TRANSCRIPT),
+        Constraint::Length(live_height(state, area.width).min(area.height)),
         Constraint::Length(results_height),
         Constraint::Length(card_height),
         Constraint::Length(prompt_height),
         Constraint::Length(1),
+        Constraint::Min(0),
     ])
     .areas(area);
 

@@ -730,6 +730,31 @@ async fn search_history(shared: &Arc<Shared>, query: HistoryQuery) {
 }
 
 /// Copy through OSC 52, which works over ssh and needs no clipboard crate.
+/// Keep the inline viewport exactly as tall as what it has to show.
+///
+/// An inline viewport's height is fixed when the terminal is constructed and `autoresize` only
+/// moves it, so growing or shrinking the live area means building a new one. Without this the
+/// viewport keeps whatever height it started with, and a session with no results paints the
+/// difference as a blank hole between the status bar and the prompt.
+/// Rebuild the viewport at the height a window of `rows` calls for.
+///
+/// Only ever driven by a resize. Building an inline viewport asks the terminal where the cursor is
+/// and waits for the reply on stdin, which crossterm's reader thread will swallow if it gets there
+/// first — so this is kept to the one moment where it is unavoidable, rather than run whenever the
+/// content changes shape.
+fn rebuild_viewport(terminal: &mut ratatui::DefaultTerminal, rows: u16) -> std::io::Result<()> {
+    let wanted = crate::cli::viewport_height(rows);
+    if wanted == terminal.get_frame().area().height {
+        return Ok(());
+    }
+    // Erase the old live area and flush it: the replacement draws itself at the cursor, and an
+    // unflushed clear leaves the previous frame behind as a second copy.
+    terminal.clear()?;
+    ratatui::backend::Backend::flush(terminal.backend_mut())?;
+    *terminal = crate::cli::new_terminal(wanted)?;
+    Ok(())
+}
+
 /// Print settled transcript turns above the viewport, into the terminal's own scrollback.
 ///
 /// This is what makes the conversation selectable with the mouse: once printed, those lines are
@@ -917,15 +942,7 @@ pub async fn run_loop(
             // needs a new one — otherwise the live area keeps the old height and ends up stranded
             // off-screen or overlapping the transcript.
             if let AppEvent::Resize { height, .. } = event {
-                let wanted = crate::cli::viewport_height(height);
-                if wanted != terminal.get_frame().area().height {
-                    // Erase the old live area first, and flush it: the replacement draws itself
-                    // lower down, and without this the previous frame is left behind as a second,
-                    // reflowed copy of the prompt sitting in the scrollback.
-                    terminal.clear()?;
-                    ratatui::backend::Backend::flush(terminal.backend_mut())?;
-                    *terminal = crate::cli::new_terminal(wanted)?;
-                }
+                rebuild_viewport(terminal, height)?;
             }
             for command in state.update(event) {
                 match command {
