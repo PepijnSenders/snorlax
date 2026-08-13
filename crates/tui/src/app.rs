@@ -388,7 +388,9 @@ impl AppState {
                 let elapsed = result.elapsed_ms;
                 self.table.load(*result, request_id);
                 self.inflight = None;
-                self.focus = Focus::Table;
+                // Focus stays on the prompt. Results arriving is not a request to explore them,
+                // and stealing focus turns the next prompt into table commands: `s` sorts,
+                // `space` marks, `a` jumps back to the prompt mid-word.
                 self.record(HistoryOutcome::Ok {
                     rows,
                     duration_ms: elapsed,
@@ -1401,6 +1403,23 @@ mod tests {
             ],
             ..ResultSet::default()
         }
+    }
+
+    #[test]
+    fn results_arriving_do_not_steal_focus_from_the_prompt() {
+        let mut state = state();
+        let request_id = RequestId(1);
+        state.inflight = Some(request_id);
+        state.update(AppEvent::QueryFinished {
+            request_id,
+            result: Box::new(results()),
+        });
+        assert_eq!(
+            state.focus,
+            Focus::Prompt,
+            "the next thing typed is a prompt, not a table command"
+        );
+        assert!(state.table.results.is_some(), "rows still loaded");
     }
 
     #[test]

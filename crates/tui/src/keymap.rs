@@ -118,6 +118,8 @@ fn prompt(state: &mut AppState, key: KeyPress) -> (Vec<AppCommand>, bool) {
 
 /// Table keys: `j/k/↑↓/g/G/ctrl+d/ctrl+u`, `space` mark, `a` ask-about-selection, `/` filter,
 /// `s` sort, `y`/`Y` yank, `esc` clear marks, `tab` refocus the prompt.
+///
+/// Any other printable character falls through to the prompt, carrying the keystroke with it.
 fn table(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
     if state.table.filtering {
         match (key.code, key.mods) {
@@ -206,6 +208,19 @@ fn table(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
             state.table.filter = None;
         }
         (KeyCode::Tab, _) => state.focus = Focus::Prompt,
+        // Typing something that is not a table command means the user wants the prompt, not the
+        // table: hand focus over and keep the character rather than swallowing it.
+        (
+            KeyCode::Char(_),
+            KeyMods {
+                ctrl: false,
+                alt: false,
+                ..
+            },
+        ) => {
+            state.focus = Focus::Prompt;
+            state.prompt.feed(key);
+        }
         _ => {}
     }
 
@@ -634,6 +649,26 @@ mod tests {
         assert_eq!(state.focus, Focus::Prompt);
         handle(&mut state, KeyPress::plain(KeyCode::Tab));
         assert_eq!(state.focus, Focus::Table);
+    }
+
+    #[test]
+    fn typing_in_table_mode_falls_through_to_the_prompt() {
+        let mut state = state();
+        with_rows(&mut state);
+        // `c` is not a table binding, so it belongs to the prompt — along with the keystroke.
+        handle(&mut state, KeyPress::plain(KeyCode::Char('c')));
+        assert_eq!(state.focus, Focus::Prompt);
+        assert_eq!(state.prompt.text(), "c");
+    }
+
+    #[test]
+    fn table_bindings_still_win_over_the_fall_through() {
+        let mut state = state();
+        with_rows(&mut state);
+        handle(&mut state, KeyPress::plain(KeyCode::Char('j')));
+        assert_eq!(state.focus, Focus::Table, "`j` scrolls, it does not type");
+        assert_eq!(state.table.cursor, 1);
+        assert!(state.prompt.text().is_empty());
     }
 
     #[test]

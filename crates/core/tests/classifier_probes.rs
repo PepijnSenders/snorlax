@@ -3,7 +3,7 @@
 //! These exist because the model's own refusal is cooperation, not enforcement: the classifier
 //! has to hold when the model is confused, jailbroken, or the SQL was hand-edited.
 
-use snorlax_core::{classify, Classification};
+use snorlax_core::{Classification, classify};
 
 /// The function-call spelling of `SET` — this one can disarm the read-only session itself.
 #[test]
@@ -26,7 +26,10 @@ fn set_config_is_never_a_read() {
 #[test]
 fn sequence_functions_are_not_reads() {
     assert_ne!(classify("select nextval('some_seq')"), Classification::Read);
-    assert_ne!(classify("select setval('some_seq', 1)"), Classification::Read);
+    assert_ne!(
+        classify("select setval('some_seq', 1)"),
+        Classification::Read
+    );
 }
 
 /// Server filesystem and administration reach outside the transaction entirely.
