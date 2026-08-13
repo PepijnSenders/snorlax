@@ -1,0 +1,72 @@
+# Testing snorlax
+
+Three tiers, cheapest first.
+
+## 1. Unit tests — no services
+
+```
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+198 tests. Covers the SQL classifier (the security-critical piece), digest formatting,
+SSE parsing, structured-output extraction, config/history roundtrips, and the keymap.
+
+## 2. End-to-end with a stub model — real database, no credentials
+
+`stub_llm.py` is a fake Anthropic `/v1/messages` endpoint. It streams canned `QueryPlan`
+responses as genuine SSE, so everything except the model's SQL quality is exercised:
+streaming into the confirm card, plan parsing, classification, execution, the results
+table, and the write-guard ceremony.
+
+```
+python3 testing/stub_llm.py 8317 &
+cargo run --release -- 'postgresql://user:pass@127.0.0.1:5432/yourdb'
+```
+
+The stub picks a plan by keyword in your prompt:
+
+| type this          | you get                                                      |
+|--------------------|--------------------------------------------------------------|
+| `tables`           | a read query over `pg_stat_user_tables` — the happy path      |
+| `orgs`             | a read query over `organizations`                             |
+| `update`           | a single-row UPDATE — exercises the write guard + unlock      |
+| `drop`             | `DROP TABLE` — must be refused as DANGEROUS                   |
+| `answer`           | a prose answer instead of SQL — answer-mode rendering         |
+
+The UPDATE targets an all-zeros UUID, so it matches nothing and cannot damage data.
+Its plan deliberately claims `expected_rowcount: 1` while the real count is 0, which is
+how you verify the agentic pre-flight reports the discrepancy rather than trusting the
+model.
+
+Two things the stub must get right, both of which are easy to break: HTTP/1.1 responses
+need `Transfer-Encoding: chunked` (without it the stream never terminates and the confirm
+card spins forever), and the server must be threaded (`ThreadingHTTPServer`) or snorlax's
+keep-alive connection blocks every other request, including `/v1/models`.
+
+## 3. Full loop with a real model
+
+Point snorlax at [cliproxyapi](https://github.com/router-for-me/CLIProxyAPI) authenticated
+against a Claude subscription:
+
+```
+cli-proxy-api -claude-login          # one-time OAuth
+cli-proxy-api --config config.yaml   # serves 127.0.0.1:8317
+snorlax <profile>
+```
+
+Only this tier tests NL→SQL quality; tiers 1 and 2 cover the machinery around it.
+
+## Driving the TUI non-interactively
+
+`tmux` gives the binary a real terminal a test harness can poke:
+
+```
+tmux new-session -d -s snorlax-test -x 200 -y 45
+tmux send-keys -t snorlax-test "snorlax <dsn>" Enter
+tmux send-keys -t snorlax-test "biggest tables" Enter
+tmux capture-pane -t snorlax-test -p
+```
+
+Note that focus moves to the results table automatically once rows land, so `tab` there
+moves *back* to the prompt.
