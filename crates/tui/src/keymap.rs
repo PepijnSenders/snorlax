@@ -195,11 +195,13 @@ fn table(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
         (KeyCode::Char('s'), KeyMods::NONE) => state.table.cycle_sort(),
         (KeyCode::Char('y'), KeyMods::NONE) => {
             if let Some(text) = current_cell(state) {
+                state.transcript.push(Turn::Info(copied(&text)));
                 return vec![AppCommand::CopyToClipboard(text)];
             }
         }
         (KeyCode::Char('Y'), _) => {
             if let Some(text) = current_row_text(state) {
+                state.transcript.push(Turn::Info(copied(&text)));
                 return vec![AppCommand::CopyToClipboard(text)];
             }
         }
@@ -234,6 +236,21 @@ fn table(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
         }];
     }
     Vec::new()
+}
+
+/// Confirmation line for a yank.
+///
+/// The clipboard write is unverifiable from in here (see `bridge::copy_to_clipboard`), so the
+/// message names the file too — that copy is the one that definitely happened.
+fn copied(text: &str) -> String {
+    let bytes = text.len();
+    match snorlax_store::paths::data_dir() {
+        Ok(dir) => format!(
+            "copied {bytes} bytes — also at {}",
+            dir.join("yank.txt").display()
+        ),
+        Err(_) => format!("copied {bytes} bytes"),
+    }
 }
 
 fn current_cell(state: &AppState) -> Option<String> {
@@ -299,10 +316,9 @@ fn confirm(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
             let Overlay::Confirm(card) = &state.overlay else {
                 return Vec::new();
             };
-            state
-                .transcript
-                .push(Turn::Info("statement copied".to_string()));
-            vec![AppCommand::CopyToClipboard(card.proposal.sql.clone())]
+            let sql = card.proposal.sql.clone();
+            state.transcript.push(Turn::Info(copied(&sql)));
+            vec![AppCommand::CopyToClipboard(sql)]
         }
         (KeyCode::Esc, _) => state.cancel_card(),
         _ => Vec::new(),

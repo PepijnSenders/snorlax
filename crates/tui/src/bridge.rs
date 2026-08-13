@@ -645,6 +645,22 @@ fn copy_to_clipboard(text: &str) {
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
     let _ = out.flush();
+
+    // OSC 52 is best-effort: it only reaches the system clipboard if every layer between here
+    // and the human forwards it (tmux `set-clipboard`, the terminal emulator, and — over SSH —
+    // whatever is on the far end). None of that is observable from in here, so the yank also
+    // goes to a file, which always works and gives the text somewhere to be shared from.
+    if let Ok(path) = yank_file() {
+        match std::fs::write(&path, text) {
+            Ok(()) => log::info("yank", format!("{} bytes → {}", text.len(), path.display())),
+            Err(err) => log::warn("yank", format!("could not write {}: {err}", path.display())),
+        }
+    }
+}
+
+/// `~/.local/share/snorlax/yank.txt` — the last yanked value, overwritten each time.
+fn yank_file() -> Result<std::path::PathBuf, snorlax_store::StoreError> {
+    Ok(snorlax_store::paths::data_dir()?.join("yank.txt"))
 }
 
 /// Minimal standard base64 (no line wrapping), for the OSC 52 payload.
