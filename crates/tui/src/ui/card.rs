@@ -89,6 +89,7 @@ pub fn draw_confirm(frame: &mut Frame<'_>, area: Rect, card: &ConfirmCard, tick:
             action("↵", "run", theme::SUCCESS),
             action("e", "edit sql", theme::DIM),
             action("r", "refine prompt", theme::DIM),
+            action("y", "copy", theme::DIM),
             action("esc", "cancel", theme::ERROR),
         ])
     };

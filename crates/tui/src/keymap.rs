@@ -294,6 +294,16 @@ fn confirm(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
             state.inflight = None;
             Vec::new()
         }
+        // The card owns the screen, so the statement cannot be selected with the mouse.
+        (KeyCode::Char('y'), KeyMods::NONE) if !streaming => {
+            let Overlay::Confirm(card) = &state.overlay else {
+                return Vec::new();
+            };
+            state
+                .transcript
+                .push(Turn::Info("statement copied".to_string()));
+            vec![AppCommand::CopyToClipboard(card.proposal.sql.clone())]
+        }
         (KeyCode::Esc, _) => state.cancel_card(),
         _ => Vec::new(),
     }
@@ -533,6 +543,7 @@ pub fn keybar(state: &AppState) -> Vec<(&'static str, &'static str)> {
             ("↵", "run"),
             ("e", "edit sql in $EDITOR"),
             ("r", "refine prompt"),
+            ("y", "copy statement"),
             ("esc", "cancel"),
         ],
         Overlay::Guard(_) => vec![
@@ -649,6 +660,24 @@ mod tests {
         assert_eq!(state.focus, Focus::Prompt);
         handle(&mut state, KeyPress::plain(KeyCode::Tab));
         assert_eq!(state.focus, Focus::Table);
+    }
+
+    #[test]
+    fn y_copies_the_proposed_statement() {
+        let mut state = state();
+        state.gate_proposal(QueryProposal::from_sql("select id from organizations"));
+        let commands = handle(&mut state, KeyPress::plain(KeyCode::Char('y'))).0;
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [AppCommand::CopyToClipboard(sql)] if sql == "select id from organizations"
+            ),
+            "expected the statement on the clipboard, got {commands:?}"
+        );
+        assert!(
+            matches!(state.overlay, Overlay::Confirm(_)),
+            "copying must not dismiss the card"
+        );
     }
 
     #[test]

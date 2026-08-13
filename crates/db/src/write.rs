@@ -8,7 +8,9 @@
 
 use std::time::{Duration, Instant};
 
-use snorlax_core::{Classification, ResultSet, Row, WriteOutcome, WritePreflight, WriteRequest};
+use snorlax_core::{
+    Classification, ResultSet, Row, WriteOutcome, WritePreflight, WriteRequest, log,
+};
 use sqlparser::ast::{AssignmentTarget, FromTable, Statement, TableWithJoins};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -225,10 +227,28 @@ pub fn inverse_statement(sql: &str, current: &ResultSet) -> Option<String> {
 pub async fn run_armed(conn: &Connection, request: &WriteRequest) -> Result<WriteOutcome, DbError> {
     single_statement_only(&request.sql)?;
 
+    // Writes are the one thing worth an unconditional audit trail: what was armed, what the
+    // rowcount had to match, and how the transaction ended.
+    log::info(
+        "db",
+        format!(
+            "ARMED WRITE — expecting {} row(s): {}",
+            request
+                .expected_rowcount
+                .map_or_else(|| "any".to_string(), |n| n.to_string()),
+            request.sql
+        ),
+    );
+
     let result = {
         let session = conn.exclusive().await;
         run_armed_transaction(&session, request).await
     };
+
+    match &result {
+        Ok(outcome) => log::info("db", format!("armed write finished: {outcome:?}")),
+        Err(err) => log::error("db", format!("armed write failed: {err}")),
+    }
 
     // The guard must be verifiably back on before this connection is used for anything else. A
     // failure here takes the connection out of service rather than being logged and forgotten.

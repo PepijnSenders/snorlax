@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use snorlax_core::{Classification, ColumnMeta, ResultSet, Row};
+use snorlax_core::{Classification, ColumnMeta, ResultSet, Row, log};
 
 use crate::conn::Connection;
 use crate::error::DbError;
@@ -29,6 +29,7 @@ pub async fn run_statement(
     max_rows: usize,
 ) -> Result<ResultSet, DbError> {
     let started = std::time::Instant::now();
+    log::info("db", format!("run [{classification:?}] {sql}"));
     // One exclusive hold for the timeout, the describe and the statement itself: they are only
     // meaningful together, and nothing else may slip a statement in between them.
     let session = conn.exclusive().await;
@@ -62,6 +63,15 @@ pub async fn run_statement(
     let mut rows: Vec<Row> = outcome.rows.into_iter().map(Row::new).collect();
     let has_more = rows.len() > max_rows;
     rows.truncate(max_rows);
+    log::info(
+        "db",
+        format!(
+            "ok — {} rows{} in {}ms",
+            rows.len(),
+            if has_more { "+ (more available)" } else { "" },
+            started.elapsed().as_millis()
+        ),
+    );
 
     Ok(ResultSet {
         columns,

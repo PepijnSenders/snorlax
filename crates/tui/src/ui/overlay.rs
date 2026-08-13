@@ -251,6 +251,27 @@ pub fn draw_help(frame: &mut Frame<'_>, area: Rect) {
             Span::styled((*description).to_string(), Style::default().fg(theme::DIM)),
         ]));
     }
+    if let Some(path) = snorlax_core::log::path() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            "log",
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::from(vec![
+            Span::styled("  file      ", Style::default().fg(theme::FG)),
+            Span::styled(path.display().to_string(), Style::default().fg(theme::DIM)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  detail    ", Style::default().fg(theme::FG)),
+            Span::styled(
+                "SNORLAX_LOG=debug (commands) or trace (full LLM bodies)",
+                Style::default().fg(theme::DIM),
+            ),
+        ]));
+    }
+
     lines.push(Line::raw(""));
     lines.push(Line::styled(
         "any key closes this",

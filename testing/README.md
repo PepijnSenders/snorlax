@@ -2,6 +2,26 @@
 
 Three tiers, cheapest first.
 
+## Logs
+
+The TUI owns the terminal, so nothing useful can be printed to it. Every run writes
+`~/.local/share/snorlax/logs/snorlax.log` instead, with the previous run kept beside it as
+`snorlax.log.1`. `/help` shows the path.
+
+```
+SNORLAX_LOG=debug snorlax     # every command and event, plus the SQL and its timing
+SNORLAX_LOG=trace snorlax     # adds full LLM request and response bodies
+tail -f ~/.local/share/snorlax/logs/snorlax.log
+```
+
+Default level is `info`: connect, schema sync, each statement run with its rowcount and
+latency, every armed write, and all errors — including panics, which the hook records
+before the screen is restored and the message scrolls away.
+
+Passwords are masked at the sink, not at the call sites, so a DSN cannot reach the file
+through a line someone forgot to redact. Note that `debug` and `trace` do include row data
+and prompts; treat a log from a production database accordingly.
+
 ## 1. Unit tests — no services
 
 ```

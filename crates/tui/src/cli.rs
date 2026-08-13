@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use snorlax_core::config::ADHOC_PROFILE;
-use snorlax_core::{AppCommand, CliOverrides, ConfirmMode};
+use snorlax_core::{AppCommand, CliOverrides, ConfirmMode, log};
 use snorlax_llm::LlmClient;
 use snorlax_store::HistoryStore;
 use thiserror::Error;
@@ -138,12 +138,24 @@ pub fn run() -> Result<(), StartupError> {
     let args = parse()?;
 
     snorlax_store::paths::ensure_dirs()?;
+    start_logging();
+
     let config = match &args.config_path {
         Some(path) => snorlax_store::config::load_from(Path::new(path))?,
         None => snorlax_store::config::load()?,
     };
     let resolved =
         snorlax_store::profile::resolve(&config, args.target.as_deref(), &args.overrides)?;
+    log::info(
+        "tui",
+        format!(
+            "start — version {} profile {} model {} dsn {}",
+            env!("CARGO_PKG_VERSION"),
+            resolved.name,
+            resolved.model,
+            log::redact_dsn(&resolved.dsn)
+        ),
+    );
 
     let store = Arc::new(HistoryStore::open()?);
     let data_dir = snorlax_store::paths::data_dir()?;
@@ -223,6 +235,26 @@ fn watch_for_termination(events: tokio::sync::mpsc::UnboundedSender<snorlax_core
 }
 
 /// Enter the alternate screen and raw mode, plus bracketed paste for the prompt bar.
+/// Open the log file for this run: `~/.local/share/snorlax/logs/snorlax.log`, truncated each
+/// start, with the previous run kept alongside it as `snorlax.log.1`.
+///
+/// Failures here are swallowed on purpose — no log is annoying, but refusing to start because
+/// of one would be worse.
+fn start_logging() {
+    let Ok(data_dir) = snorlax_store::paths::data_dir() else {
+        return;
+    };
+    let logs = data_dir.join("logs");
+    let current = logs.join("snorlax.log");
+    // Keep one generation back: the interesting run is often the one that just crashed.
+    let _ = std::fs::create_dir_all(&logs);
+    let _ = std::fs::rename(&current, logs.join("snorlax.log.1"));
+
+    let level =
+        std::env::var("SNORLAX_LOG").map_or(log::Level::Info, |raw| log::Level::parse(&raw));
+    let _ = log::init(&current, level);
+}
+
 fn init_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
     let terminal = ratatui::try_init()?;
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
@@ -241,6 +273,8 @@ fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
+        // The panic message scrolls past with the restored screen; the log is what survives.
+        log::error("panic", info);
         previous(info);
     }));
 }

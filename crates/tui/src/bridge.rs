@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use snorlax_core::{
-    AppCommand, AppEvent, HistoryEntry, HistoryQuery, LlmConfig, ModelInfo, SessionPolicy,
+    AppCommand, AppEvent, HistoryEntry, HistoryQuery, LlmConfig, ModelInfo, SessionPolicy, log,
 };
 use snorlax_db::Connection;
 use snorlax_llm::{LlmClient, TurnUpdate};
@@ -95,6 +95,18 @@ impl Shared {
     }
 
     fn send(&self, event: AppEvent) {
+        match &event {
+            // Failures are the reason the log exists: never hide them behind a level.
+            AppEvent::Error(message) => log::error("event", message),
+            AppEvent::ConnectFailed(message) => log::error("event", format!("connect: {message}")),
+            AppEvent::SchemaSyncFailed(message) => {
+                log::error("event", format!("schema sync: {message}"));
+            }
+            other if log::enabled(log::Level::Debug) => {
+                log::debug("event", summarize(&format!("{other:?}")));
+            }
+            _ => {}
+        }
         // The receiver only goes away when the app is already shutting down.
         let _ = self.events.send(event);
     }
@@ -139,6 +151,9 @@ impl Bridge {
 
     /// Perform one command, spawning a task when it is long-running.
     pub fn dispatch(&self, command: AppCommand) {
+        if log::enabled(log::Level::Debug) {
+            log::debug("command", summarize(&format!("{command:?}")));
+        }
         let shared = Arc::clone(&self.shared);
         match command {
             AppCommand::Connect { dsn } => {
@@ -609,6 +624,23 @@ async fn search_history(shared: &Arc<Shared>, query: HistoryQuery) {
 }
 
 /// Copy through OSC 52, which works over ssh and needs no clipboard crate.
+/// One-line form of a `Debug` rendering: result sets and schema digests are far too big to log
+/// whole, and the discriminant plus a little context is what makes the log readable.
+fn summarize(debug: &str) -> String {
+    const LIMIT: usize = 240;
+    let flattened = debug.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flattened.len() <= LIMIT {
+        return flattened;
+    }
+    let cut = flattened
+        .char_indices()
+        .map(|(i, _)| i)
+        .take_while(|i| *i <= LIMIT)
+        .last()
+        .unwrap_or(0);
+    format!("{}… ({} bytes)", &flattened[..cut], flattened.len())
+}
+
 fn copy_to_clipboard(text: &str) {
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()));

@@ -5,7 +5,7 @@
 
 use futures::StreamExt;
 use serde_json::json;
-use snorlax_core::{ANTHROPIC_VERSION, LlmConfig, QueryPlan, ToolCall, ToolContext};
+use snorlax_core::{ANTHROPIC_VERSION, LlmConfig, QueryPlan, ToolCall, ToolContext, log};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -164,10 +164,20 @@ impl LlmClient {
                 }
                 RoundOutcome::Text(text) => match crate::parse::parse_plan(&text) {
                     Ok(plan) => {
+                        if log::enabled(log::Level::Trace) {
+                            log::trace("llm", format!("final text: {text}"));
+                        }
                         let _ = tx.send(TurnUpdate::Plan(Box::new(plan)));
                         return;
                     }
                     Err(err) if !retried => {
+                        // The most common real failure: the model wrapped the plan in prose, or
+                        // emitted a schema that does not validate. Keep the text that caused it.
+                        log::warn("llm", format!("plan did not parse ({err}), retrying once"));
+                        log::debug(
+                            "llm",
+                            format!("unparsed text: {}", truncate_chars(&text, 2_000)),
+                        );
                         retried = true;
                         messages.push(json!({ "role": "assistant", "content": text }));
                         messages.push(
@@ -175,6 +185,11 @@ impl LlmClient {
                         );
                     }
                     Err(err) => {
+                        log::error("llm", format!("plan did not parse after retry: {err}"));
+                        log::debug(
+                            "llm",
+                            format!("unparsed text: {}", truncate_chars(&text, 2_000)),
+                        );
                         let _ = tx.send(TurnUpdate::Failed(LlmError::Plan(err).to_string()));
                         return;
                     }
@@ -190,6 +205,14 @@ impl LlmClient {
         body: serde_json::Value,
         tx: &mpsc::UnboundedSender<TurnUpdate>,
     ) -> Result<RoundOutcome, LlmError> {
+        log::debug(
+            "llm",
+            format!("POST {} model {}", self.endpoint, self.model),
+        );
+        if log::enabled(log::Level::Trace) {
+            log::trace("llm", format!("request body: {body}"));
+        }
+
         let response = self
             .http
             .post(&self.endpoint)
@@ -199,14 +222,18 @@ impl LlmClient {
             .json(&body)
             .send()
             .await
-            .map_err(|source| LlmError::Transport {
-                endpoint: self.endpoint.clone(),
-                source,
+            .map_err(|source| {
+                log::error("llm", format!("transport: {} — {source}", self.endpoint));
+                LlmError::Transport {
+                    endpoint: self.endpoint.clone(),
+                    source,
+                }
             })?;
 
         let status = response.status();
         if !status.is_success() {
             let body_text = response.text().await.unwrap_or_default();
+            log::error("llm", format!("http {status}: {body_text}"));
             return Err(LlmError::Status {
                 status: status.as_u16(),
                 body: truncate_chars(&body_text, 2_000),

@@ -19,6 +19,7 @@ pub mod event;
 pub mod history;
 pub mod ids;
 pub mod keys;
+pub mod log;
 pub mod plan;
 pub mod policy;
 pub mod results;
