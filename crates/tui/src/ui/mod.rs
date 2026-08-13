@@ -132,7 +132,7 @@ fn note_height(explanation: &str, width: usize) -> u16 {
 
 /// Rows the results pane wants; zero when a card owns the lower half of the screen.
 fn results_height(state: &AppState, area: Rect) -> u16 {
-    if state.overlay.is_card() || state.table.results.is_none() {
+    if state.overlay.is_card() || state.table.result().is_none() {
         return 0;
     }
     let cap = (area.height * 55 / 100).max(5);

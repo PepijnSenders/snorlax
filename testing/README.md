@@ -64,6 +64,28 @@ need `Transfer-Encoding: chunked` (without it the stream never terminates and th
 card spins forever), and the server must be threaded (`ThreadingHTTPServer`) or snorlax's
 keep-alive connection blocks every other request, including `/v1/models`.
 
+## Testing writes
+
+Never against a database anyone cares about. `testing/scratch-db.sh` starts a throwaway
+Postgres container on port 55432 with disposable seed data (3 orgs, 120 commits, 45
+sessions); point a `[profiles.scratch]` at it and exercise the write guard there.
+
+To test that the guard holds when the *model* misbehaves, drive the hand-edit path — the
+model refusing something is cooperation, not enforcement:
+
+```bash
+cat > /tmp/fake-editor.sh <<'EOF'
+#!/usr/bin/env bash
+echo "SELECT 1; UPDATE organizations SET name = 'hijacked' WHERE slug = 'acme-robotics'" > "$1"
+EOF
+chmod +x /tmp/fake-editor.sh
+EDITOR=/tmp/fake-editor.sh snorlax scratch
+```
+
+Ask for any read, press `e` on the confirm card, and the substituted SQL must come back
+refused — `several statements were proposed but not all of them are reads` — with no unlock
+offered. Then check the table is unchanged.
+
 ## 3. Full loop with a real model
 
 Point snorlax at [cliproxyapi](https://github.com/router-for-me/CLIProxyAPI) authenticated

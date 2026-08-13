@@ -378,19 +378,39 @@ impl AppState {
                 });
                 Vec::new()
             }
-            AppEvent::QueryFinished { request_id, result } => {
+            AppEvent::QueryFinished {
+                request_id,
+                index,
+                total,
+                result,
+            } => {
                 if self.is_stale(request_id) {
                     return Vec::new();
                 }
-                self.transcript
-                    .push(Turn::Result(format!("✓ {}", result.summary_line())));
+                let summary = result.summary_line();
+                self.transcript.push(Turn::Result(if total > 1 {
+                    format!("✓ [{}/{total}] {summary}", index + 1)
+                } else {
+                    format!("✓ {summary}")
+                }));
                 let rows = result.rows.len() as u64;
                 let elapsed = result.elapsed_ms;
-                self.table.load(*result, request_id);
-                self.inflight = None;
+                // The first statement replaces the previous run's results; the rest join it as
+                // further tabs.
+                if index == 0 {
+                    self.table.load(*result, request_id);
+                } else {
+                    self.table.push_set(*result);
+                }
                 // Focus stays on the prompt. Results arriving is not a request to explore them,
                 // and stealing focus turns the next prompt into table commands: `s` sorts,
                 // `space` marks, `a` jumps back to the prompt mid-word.
+                if index + 1 < total {
+                    // More statements still to run: the turn is not over, so leave `inflight` set
+                    // and do not write history yet.
+                    return Vec::new();
+                }
+                self.inflight = None;
                 self.record(HistoryOutcome::Ok {
                     rows,
                     duration_ms: elapsed,
@@ -398,13 +418,14 @@ impl AppState {
             }
             AppEvent::QueryPage {
                 request_id,
+                index,
                 rows,
                 has_more,
             } => {
-                if self.table.request_id != request_id {
+                if self.table.request_id != request_id || index != self.table.active {
                     return Vec::new();
                 }
-                if let Some(results) = &mut self.table.results {
+                if let Some(results) = self.table.result_mut() {
                     results.rows.extend(rows);
                     results.has_more = has_more;
                 }
@@ -588,7 +609,7 @@ impl AppState {
             request_id,
             prompt,
             selection,
-            result_context: self.table.results.clone().map(Box::new),
+            result_context: self.table.result().cloned().map(Box::new),
         }))]
     }
 
@@ -609,13 +630,13 @@ impl AppState {
         let request_id = self.inflight.unwrap_or_else(|| self.ids.next());
         self.inflight = Some(request_id);
 
-        match self.policy.gate(classification) {
+        match self.policy.gate_report(&proposal.report()) {
             ExecutionGate::AutoRun => {
                 self.overlay = Overlay::None;
                 self.prompt.undim();
                 vec![AppCommand::RunQuery {
                     request_id,
-                    sql: proposal.sql,
+                    statements: proposal.statements(),
                     classification,
                     timeout_ms: timeout_ms(&self.policy, classification),
                 }]
@@ -674,13 +695,13 @@ impl AppState {
             return Vec::new();
         };
         let classification = card.proposal.verified_classification();
-        match self.policy.gate(classification) {
+        match self.policy.gate_report(&card.proposal.report()) {
             ExecutionGate::AutoRun | ExecutionGate::Confirm => {
                 self.prompt.undim();
                 self.inflight = Some(card.request_id);
                 vec![AppCommand::RunQuery {
                     request_id: card.request_id,
-                    sql: card.proposal.sql,
+                    statements: card.proposal.statements(),
                     classification,
                     timeout_ms: timeout_ms(&self.policy, classification),
                 }]
@@ -1122,8 +1143,10 @@ pub enum Turn {
 /// The results pane.
 #[derive(Debug, Default)]
 pub struct TableState {
-    /// The current result set.
-    pub results: Option<ResultSet>,
+    /// One result set per statement of the last run. A single statement leaves exactly one.
+    pub sets: Vec<ResultSet>,
+    /// Which set the pane is showing.
+    pub active: usize,
     /// Selected row, as an index into [`TableState::visible_rows`].
     pub cursor: usize,
     /// First visible row.
@@ -1145,10 +1168,56 @@ pub struct TableState {
 }
 
 impl TableState {
-    /// Adopt a fresh result set.
+    /// The set currently on screen.
+    #[must_use]
+    pub fn result(&self) -> Option<&ResultSet> {
+        self.sets.get(self.active)
+    }
+
+    /// The set currently on screen, mutably (paging appends to it).
+    pub fn result_mut(&mut self) -> Option<&mut ResultSet> {
+        self.sets.get_mut(self.active)
+    }
+
+    /// Adopt a fresh result set, discarding whatever the previous run left.
     pub fn load(&mut self, results: ResultSet, request_id: RequestId) {
-        self.results = Some(results);
+        self.sets = vec![results];
+        self.active = 0;
         self.request_id = request_id;
+        self.reset_view();
+    }
+
+    /// Append the next statement's result set to the current batch.
+    ///
+    /// The pane keeps showing the first one: the batch is presented in the order it was proposed,
+    /// and a later statement finishing should not yank the view out from under the reader.
+    pub fn push_set(&mut self, results: ResultSet) {
+        self.sets.push(results);
+    }
+
+    /// Show set `index`, if it exists.
+    ///
+    /// View state (cursor, marks, filter, sort) is per-pane rather than per-set: switching starts
+    /// the new set from the top with nothing marked, which is what "look at the other result"
+    /// means in practice.
+    pub fn select(&mut self, index: usize) {
+        if index < self.sets.len() && index != self.active {
+            self.active = index;
+            self.reset_view();
+        }
+    }
+
+    /// Move to the next or previous set, wrapping.
+    pub fn cycle(&mut self, delta: isize) {
+        if self.sets.len() < 2 {
+            return;
+        }
+        let len = self.sets.len() as isize;
+        let next = (self.active as isize + delta).rem_euclid(len);
+        self.select(next as usize);
+    }
+
+    fn reset_view(&mut self) {
         self.cursor = 0;
         self.offset = 0;
         self.col = 0;
@@ -1162,7 +1231,7 @@ impl TableState {
     /// Row indices after filtering and sorting, which is what the widget draws.
     #[must_use]
     pub fn visible_rows(&self) -> Vec<usize> {
-        let Some(results) = &self.results else {
+        let Some(results) = self.result() else {
             return Vec::new();
         };
         let needle = self
@@ -1205,7 +1274,7 @@ impl TableState {
     /// The marked rows as a selection to attach to the next prompt.
     #[must_use]
     pub fn selection(&self) -> Option<snorlax_core::SelectionContext> {
-        let results = self.results.as_ref()?;
+        let results = self.result()?;
         if self.marks.is_empty() {
             return None;
         }
@@ -1269,7 +1338,7 @@ impl TableState {
     /// bottom of a handful of matches with no way to discover the rest.
     #[must_use]
     pub fn wants_page(&self) -> bool {
-        match &self.results {
+        match self.result() {
             Some(results) => {
                 results.has_more
                     && !self.paging
@@ -1412,6 +1481,8 @@ mod tests {
         state.inflight = Some(request_id);
         state.update(AppEvent::QueryFinished {
             request_id,
+            index: 0,
+            total: 1,
             result: Box::new(results()),
         });
         assert_eq!(
@@ -1419,7 +1490,54 @@ mod tests {
             Focus::Prompt,
             "the next thing typed is a prompt, not a table command"
         );
-        assert!(state.table.results.is_some(), "rows still loaded");
+        assert!(state.table.result().is_some(), "rows still loaded");
+    }
+
+    #[test]
+    fn a_batch_lands_as_tabs_and_only_completes_on_the_last_statement() {
+        let mut state = state();
+        let request_id = RequestId(1);
+        state.inflight = Some(request_id);
+
+        state.update(AppEvent::QueryFinished {
+            request_id,
+            index: 0,
+            total: 2,
+            result: Box::new(results()),
+        });
+        assert_eq!(state.table.sets.len(), 1);
+        assert_eq!(
+            state.inflight,
+            Some(request_id),
+            "the turn is not over while statements remain"
+        );
+
+        state.update(AppEvent::QueryFinished {
+            request_id,
+            index: 1,
+            total: 2,
+            result: Box::new(results()),
+        });
+        assert_eq!(state.table.sets.len(), 2, "both result sets are kept");
+        assert_eq!(state.table.active, 0, "the view stays on the first");
+        assert_eq!(state.inflight, None, "the turn completes on the last one");
+    }
+
+    #[test]
+    fn tab_selection_wraps_and_resets_the_view() {
+        let mut state = state();
+        state.table.load(results(), RequestId(1));
+        state.table.push_set(results());
+        state.table.cursor = 2;
+        state.table.marks.push(1);
+
+        state.table.cycle(1);
+        assert_eq!(state.table.active, 1);
+        assert_eq!(state.table.cursor, 0, "the new set starts at the top");
+        assert!(state.table.marks.is_empty(), "marks belong to the old set");
+
+        state.table.cycle(1);
+        assert_eq!(state.table.active, 0, "cycling wraps");
     }
 
     #[test]
@@ -1619,7 +1737,7 @@ mod tests {
         // which used to mean `wants_page` could never fire again.
         table.filter = Some("7".into());
         table.cursor = table.visible_len().saturating_sub(1);
-        assert!(table.visible_len() < table.results.as_ref().unwrap().rows.len());
+        assert!(table.visible_len() < table.result().unwrap().rows.len());
         assert!(table.wants_page());
     }
 

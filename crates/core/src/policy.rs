@@ -147,6 +147,18 @@ impl SessionPolicy {
         }
     }
 
+    /// Gate a whole proposal, which may hold more than one statement.
+    ///
+    /// A batch is admissible only when every statement is a read; anything else falls back to the
+    /// single-statement rules, so a write can never ride along beside another statement.
+    #[must_use]
+    pub fn gate_report(&self, report: &crate::ClassificationReport) -> ExecutionGate {
+        if report.is_multi_statement() && !report.all_reads() {
+            return ExecutionGate::Refused(RefusalReason::MultiStatementNotAllRead);
+        }
+        self.gate(report.overall)
+    }
+
     /// Statement timeout to apply for a given classification.
     #[must_use]
     pub fn timeout_for(&self, classification: Classification) -> Duration {
@@ -186,6 +198,8 @@ pub enum RefusalReason {
     DangerousNotAllowed,
     /// Profile sets `writes = "never"`.
     WritesDisabled,
+    /// Several statements were proposed and at least one of them is not a read.
+    MultiStatementNotAllRead,
 }
 
 impl RefusalReason {
@@ -197,6 +211,10 @@ impl RefusalReason {
                 "classified DANGEROUS — relaunch with --allow-danger to permit"
             }
             RefusalReason::WritesDisabled => "this profile is read-only (writes = never)",
+            RefusalReason::MultiStatementNotAllRead => {
+                "several statements were proposed but not all of them are reads — \
+                 only a read-only batch may run together"
+            }
         }
     }
 }

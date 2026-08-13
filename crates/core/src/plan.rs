@@ -102,6 +102,26 @@ impl QueryProposal {
         classify(&self.sql)
     }
 
+    /// The full per-statement verdict. `sql` may hold several statements when they are all reads.
+    #[must_use]
+    pub fn report(&self) -> crate::ClassificationReport {
+        crate::classify_report(&self.sql)
+    }
+
+    /// The statements to execute, in order.
+    ///
+    /// One element for an ordinary statement. Falls back to the raw text when nothing parsed, so
+    /// the error surfaces from Postgres rather than from an empty batch.
+    #[must_use]
+    pub fn statements(&self) -> Vec<String> {
+        let statements = self.report().statements_sql();
+        if statements.is_empty() {
+            vec![self.sql.clone()]
+        } else {
+            statements
+        }
+    }
+
     /// True when the model under-reported the risk. Worth surfacing on the card.
     #[must_use]
     pub fn model_understated_risk(&self) -> bool {

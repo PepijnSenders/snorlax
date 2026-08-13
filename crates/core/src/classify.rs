@@ -178,6 +178,30 @@ impl ClassificationReport {
         self.statements.len() > 1
     }
 
+    /// True when every statement is a plain read.
+    ///
+    /// This is what makes a batch admissible: several reads can run back to back with nothing to
+    /// verify between them, whereas a batch containing a write would have to prove a rowcount per
+    /// statement — which the guard is not built to do, and which `write::run_armed` refuses.
+    #[must_use]
+    pub fn all_reads(&self) -> bool {
+        self.parse_error.is_none()
+            && !self.statements.is_empty()
+            && self
+                .statements
+                .iter()
+                .all(|s| s.classification == Classification::Read)
+    }
+
+    /// Each statement's own SQL, re-rendered from the parsed AST.
+    ///
+    /// Splitting here rather than on `;` in the caller means the split cannot disagree with what
+    /// was classified: these are the exact strings each verdict was reached about.
+    #[must_use]
+    pub fn statements_sql(&self) -> Vec<String> {
+        self.statements.iter().map(|s| s.sql.clone()).collect()
+    }
+
     /// Every reason across every statement, deduplicated in first-seen order.
     #[must_use]
     pub fn reasons(&self) -> Vec<&DangerReason> {
@@ -188,6 +212,27 @@ impl ClassificationReport {
             }
         }
         out
+    }
+}
+
+/// The main table a `SELECT` reads from, for labelling its result set.
+///
+/// Best-effort and deliberately shallow: the first `FROM` relation of the outermost query, with
+/// no attempt to see through CTEs, sub-selects or joins. It names a tab; nothing depends on it.
+#[must_use]
+pub fn primary_table(sql: &str) -> Option<String> {
+    use sqlparser::ast::TableFactor;
+
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+    let Statement::Query(query) = statements.first()? else {
+        return None;
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    match &select.from.first()?.relation {
+        TableFactor::Table { name, .. } => name.0.last().map(ToString::to_string),
+        _ => None,
     }
 }
 

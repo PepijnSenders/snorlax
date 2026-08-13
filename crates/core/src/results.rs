@@ -77,6 +77,10 @@ pub struct ResultSet {
     pub elapsed_ms: u64,
     /// Classification of the statement that produced this.
     pub classification: Classification,
+    /// Short name for this set, used to label its tab when a batch produced several. Normally the
+    /// statement's main table.
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 impl ResultSet {

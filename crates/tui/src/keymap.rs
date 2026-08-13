@@ -99,7 +99,7 @@ fn prompt(state: &mut AppState, key: KeyPress) -> (Vec<AppCommand>, bool) {
             },
         ) => (state.submit_prompt(), true),
         (KeyCode::Tab, KeyMods::NONE) => {
-            if state.table.results.is_some() {
+            if state.table.result().is_some() {
                 state.focus = Focus::Table;
             }
             (Vec::new(), true)
@@ -155,8 +155,7 @@ fn table(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
 
     let columns = state
         .table
-        .results
-        .as_ref()
+        .result()
         .map_or(0, |r| r.columns.len().saturating_sub(1));
 
     match (key.code, key.mods) {
@@ -191,6 +190,12 @@ fn table(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
         (KeyCode::Char('/'), KeyMods::NONE) => {
             state.table.filtering = true;
             state.table.filter = Some(String::new());
+        }
+        // Batch results: `[` / `]` walk the tabs, digits jump straight to one.
+        (KeyCode::Char('['), KeyMods::NONE) => state.table.cycle(-1),
+        (KeyCode::Char(']'), KeyMods::NONE) => state.table.cycle(1),
+        (KeyCode::Char(digit @ '1'..='9'), KeyMods::NONE) => {
+            state.table.select(digit as usize - '1' as usize);
         }
         (KeyCode::Char('s'), KeyMods::NONE) => state.table.cycle_sort(),
         (KeyCode::Char('y'), KeyMods::NONE) => {
@@ -228,9 +233,10 @@ fn table(state: &mut AppState, key: KeyPress) -> Vec<AppCommand> {
 
     if state.table.wants_page() {
         state.table.paging = true;
-        let offset = state.table.results.as_ref().map_or(0, |r| r.rows.len());
+        let offset = state.table.result().map_or(0, |r| r.rows.len());
         return vec![AppCommand::FetchMoreRows {
             request_id: state.table.request_id,
+            index: state.table.active,
             offset,
             limit: PAGE_SIZE,
         }];
@@ -254,7 +260,7 @@ fn copied(text: &str) -> String {
 }
 
 fn current_cell(state: &AppState) -> Option<String> {
-    let results = state.table.results.as_ref()?;
+    let results = state.table.result()?;
     let row = state.table.current_row()?;
     Some(
         results
@@ -267,7 +273,7 @@ fn current_cell(state: &AppState) -> Option<String> {
 }
 
 fn current_row_text(state: &AppState) -> Option<String> {
-    let results = state.table.results.as_ref()?;
+    let results = state.table.result()?;
     let row = state.table.current_row()?;
     Some(
         results
@@ -807,7 +813,7 @@ mod tests {
     fn scrolling_near_the_end_asks_for_another_page() {
         let mut state = state();
         with_rows(&mut state);
-        if let Some(results) = &mut state.table.results {
+        if let Some(results) = state.table.result_mut() {
             results.has_more = true;
         }
         let commands = table(&mut state, KeyPress::plain(KeyCode::Char('G')));

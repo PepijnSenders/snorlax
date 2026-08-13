@@ -3,7 +3,7 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders};
 
 use crate::app::{AppState, Focus, SortDirection};
@@ -29,7 +29,7 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let title_style = Style::default().fg(if focused { theme::ACCENT } else { theme::DIM });
 
     let rows_total = state.table.visible_len();
-    let title = match &state.table.results {
+    let title = match state.table.result() {
         Some(results) => format!(
             " results — {}{} rows ",
             rows_total,
@@ -38,10 +38,36 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         None => " results ".to_string(),
     };
 
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border))
-        .title_top(Line::styled(title, title_style))
+        .title_top(Line::styled(title, title_style));
+
+    // A batch gets a tab strip on the top edge: `1 commits · 2 sessions`, active one lit.
+    if state.table.sets.len() > 1 {
+        let mut spans = vec![Span::raw(" ")];
+        for (index, set) in state.table.sets.iter().enumerate() {
+            let selected = index == state.table.active;
+            let style = if selected {
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme::DIM)
+            };
+            if index > 0 {
+                spans.push(Span::styled(" · ", Style::default().fg(theme::DIM)));
+            }
+            spans.push(Span::styled(
+                format!("{} {}", index + 1, tab_label(set)),
+                style,
+            ));
+        }
+        spans.push(Span::raw(" "));
+        block = block.title_top(Line::from(spans).right_aligned());
+    }
+
+    let block = block
         .title_bottom(Line::styled(
             format!(" {} ", footer(state)),
             Style::default().fg(theme::DIM),
@@ -56,7 +82,7 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let Some(results) = &state.table.results else {
+    let Some(results) = state.table.result() else {
         return;
     };
     if inner.width <= GUTTER || inner.height < 2 {
@@ -143,7 +169,7 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 /// Sized from the visible rows only, so a 500-row page does not have to be measured to paint.
 #[must_use]
 pub fn column_widths(state: &AppState, area: Rect) -> Vec<u16> {
-    let Some(results) = &state.table.results else {
+    let Some(results) = state.table.result() else {
         return Vec::new();
     };
     let mut widths: Vec<u16> = results
@@ -179,6 +205,16 @@ pub fn column_widths(state: &AppState, area: Rect) -> Vec<u16> {
 
 /// Footer text: position, mark count, key hints.
 #[must_use]
+/// Short name for a tab: the statement's main table, falling back to its first column.
+fn tab_label(set: &snorlax_core::ResultSet) -> String {
+    let name = set.label.clone().unwrap_or_else(|| {
+        set.columns
+            .first()
+            .map_or_else(|| "result".to_string(), |c| c.name.clone())
+    });
+    format!("{name} ({})", set.rows.len())
+}
+
 pub fn footer(state: &AppState) -> String {
     let total = state.table.visible_len();
     let position = if total == 0 {
@@ -186,7 +222,7 @@ pub fn footer(state: &AppState) -> String {
     } else {
         format!("row {}/{}", state.table.cursor + 1, total)
     };
-    let columns = state.table.results.as_ref().map_or(0, |r| r.columns.len());
+    let columns = state.table.result().map_or(0, |r| r.columns.len());
     let mut parts = vec![position, format!("col {}/{}", state.table.col + 1, columns)];
     if !state.table.marks.is_empty() {
         parts.push(format!("{} marked", state.table.marks.len()));
@@ -206,10 +242,10 @@ pub fn footer(state: &AppState) -> String {
 
 /// Right-hand key hints in the pane footer.
 fn hints(state: &AppState) -> &'static str {
-    if state.focus == Focus::Table {
-        "↑↓/jk scroll · space mark · a ask · s sort · / filter · y yank"
-    } else {
-        "tab to focus"
+    match (state.focus, state.table.sets.len() > 1) {
+        (Focus::Table, true) => "[/] tabs · jk scroll · space mark · a ask · s sort · / filter",
+        (Focus::Table, false) => "↑↓/jk scroll · space mark · a ask · s sort · / filter · y yank",
+        (Focus::Prompt, _) => "tab to focus",
     }
 }
 

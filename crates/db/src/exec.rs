@@ -81,6 +81,7 @@ pub async fn run_statement(
         command_tag: outcome.rows_affected.map(|n| format!("SELECT {n}")),
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         classification,
+        label: snorlax_core::classify::primary_table(sql),
     })
 }
 

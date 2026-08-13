@@ -61,7 +61,9 @@ struct Shared {
     policy: RwLock<SessionPolicy>,
     digest_text: RwLock<Option<String>>,
     recent: RwLock<Vec<HistoryEntry>>,
-    last_sql: RwLock<Option<String>>,
+    /// The statements of the last run, indexed as the results pane indexes its tabs — lazy paging
+    /// re-runs one of them with a new `OFFSET`.
+    last_sql: RwLock<Vec<String>>,
     cancel: Mutex<Option<oneshot::Sender<()>>>,
     /// How many statements are on the wire, so `ctrl+c` only sends a Postgres `CancelRequest`
     /// when there is something to cancel.
@@ -129,7 +131,7 @@ impl Bridge {
             policy: RwLock::new(setup.policy),
             digest_text: RwLock::new(None),
             recent: RwLock::new(Vec::new()),
-            last_sql: RwLock::new(None),
+            last_sql: RwLock::new(Vec::new()),
             cancel: Mutex::new(None),
             statements: AtomicUsize::new(0),
         });
@@ -205,7 +207,7 @@ impl Bridge {
             }
             AppCommand::RunQuery {
                 request_id,
-                sql,
+                statements,
                 classification,
                 timeout_ms,
             } => {
@@ -220,50 +222,63 @@ impl Bridge {
                             return;
                         }
                     };
-                    shared.send(AppEvent::QueryStarted {
-                        request_id,
-                        sql: sql.clone(),
-                        classification,
-                    });
-                    *shared.last_sql.write().await = Some(sql.clone());
+                    *shared.last_sql.write().await = statements.clone();
 
                     let _busy = Busy::new(&shared);
                     let max_rows = shared.policy.read().await.max_rows;
-                    match snorlax_db::exec::run_statement(
-                        &conn,
-                        &sql,
-                        classification,
-                        Duration::from_millis(timeout_ms),
-                        max_rows,
-                    )
-                    .await
-                    {
-                        Ok(result) => shared.send(AppEvent::QueryFinished {
+                    let total = statements.len();
+
+                    for (index, sql) in statements.into_iter().enumerate() {
+                        shared.send(AppEvent::QueryStarted {
                             request_id,
-                            result: Box::new(result),
-                        }),
-                        Err(err) => shared.send(AppEvent::QueryFailed {
-                            request_id,
-                            message: err.to_string(),
-                        }),
+                            sql: sql.clone(),
+                            classification,
+                        });
+                        match snorlax_db::exec::run_statement(
+                            &conn,
+                            &sql,
+                            classification,
+                            Duration::from_millis(timeout_ms),
+                            max_rows,
+                        )
+                        .await
+                        {
+                            Ok(result) => shared.send(AppEvent::QueryFinished {
+                                request_id,
+                                index,
+                                total,
+                                result: Box::new(result),
+                            }),
+                            // Stop the batch on the first failure: the later statements were
+                            // proposed as one answer, and half of one is more confusing than none.
+                            Err(err) => {
+                                shared.send(AppEvent::QueryFailed {
+                                    request_id,
+                                    message: err.to_string(),
+                                });
+                                return;
+                            }
+                        }
                     }
                 });
             }
             AppCommand::FetchMoreRows {
                 request_id,
+                index,
                 offset,
                 limit,
             } => {
                 tokio::spawn(async move {
                     let (Ok(conn), Some(sql)) = (
                         shared.connection().await,
-                        shared.last_sql.read().await.clone(),
+                        shared.last_sql.read().await.get(index).cloned(),
                     ) else {
                         return;
                     };
                     match snorlax_db::exec::fetch_more(&conn, &sql, offset, limit).await {
                         Ok((rows, has_more)) => shared.send(AppEvent::QueryPage {
                             request_id,
+                            index,
                             rows,
                             has_more,
                         }),

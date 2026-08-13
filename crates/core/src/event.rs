@@ -118,10 +118,14 @@ pub enum AppEvent {
         /// Verified classification.
         classification: Classification,
     },
-    /// The first page of results landed.
+    /// The first page of one statement's results landed.
     QueryFinished {
         /// Which request.
         request_id: RequestId,
+        /// Position of this statement within the batch; `0` for an ordinary single statement.
+        index: usize,
+        /// How many statements the batch holds. `1` for an ordinary single statement.
+        total: usize,
         /// Columns, rows, timing.
         result: Box<ResultSet>,
     },
@@ -129,6 +133,8 @@ pub enum AppEvent {
     QueryPage {
         /// Which request.
         request_id: RequestId,
+        /// Which statement of the batch the rows belong to.
+        index: usize,
         /// Rows appended to the existing result set.
         rows: Vec<Row>,
         /// Whether postgres still has more.
@@ -199,21 +205,26 @@ pub enum AppCommand {
     /// statement on the wire if one is running (a Postgres `CancelRequest`, not just a dropped
     /// wait).
     Cancel(RequestId),
-    /// Execute a classified statement.
+    /// Execute one or more classified statements.
+    ///
+    /// More than one is only ever dispatched for an all-read batch (see
+    /// `SessionPolicy::gate_report`); they run in order, each producing its own result set.
     RunQuery {
         /// Correlates the resulting events.
         request_id: RequestId,
-        /// The statement.
-        sql: String,
-        /// Locally verified classification.
+        /// The statements, in the order the model proposed them.
+        statements: Vec<String>,
+        /// Locally verified classification of the batch as a whole.
         classification: Classification,
-        /// `SET statement_timeout` value.
+        /// `SET statement_timeout` value, applied per statement.
         timeout_ms: u64,
     },
     /// Fetch the next slice of a result set as the user scrolls.
     FetchMoreRows {
         /// Which result set.
         request_id: RequestId,
+        /// Which statement of the batch the rows belong to.
+        index: usize,
         /// Rows already held.
         offset: usize,
         /// How many more to fetch.

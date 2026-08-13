@@ -57,6 +57,38 @@ fn ordinary_functions_stay_reads() {
     }
 }
 
+/// A batch may only ever run when every statement in it is a read.
+#[test]
+fn a_batch_containing_a_write_is_refused() {
+    use snorlax_core::{
+        CliOverrides, ExecutionGate, Profile, RefusalReason, SessionPolicy, classify_report,
+    };
+
+    let policy = SessionPolicy::from_profile("test", &Profile::default(), &CliOverrides::default());
+    let sneaky = "SELECT 1; UPDATE organizations SET name = 'x' WHERE id = '1'";
+    assert_eq!(
+        policy.gate_report(&classify_report(sneaky)),
+        ExecutionGate::Refused(RefusalReason::MultiStatementNotAllRead),
+        "a write must never ride along beside another statement"
+    );
+}
+
+/// Two reads are admissible, and split into exactly the statements that were classified.
+#[test]
+fn a_read_only_batch_is_admitted_and_splits() {
+    use snorlax_core::{QueryProposal, classify_report};
+
+    let sql = "SELECT 1 AS a; SELECT 2 AS b";
+    let report = classify_report(sql);
+    assert!(report.all_reads());
+    assert!(report.is_multi_statement());
+
+    let statements = QueryProposal::from_sql(sql).statements();
+    assert_eq!(statements.len(), 2, "{statements:?}");
+    assert!(statements[0].to_uppercase().contains("AS A"));
+    assert!(statements[1].to_uppercase().contains("AS B"));
+}
+
 /// `pg_sleep` holds the connection but writes nothing; the statement timeout is what bounds it.
 /// Documented here so a future change to the denylist is a deliberate decision, not a surprise.
 #[test]
