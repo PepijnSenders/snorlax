@@ -138,10 +138,22 @@ impl ToolCall {
         match self {
             ToolCall::DescribeTable { name } => format!("describe_table({name})"),
             ToolCall::SampleRows { table, limit } => format!("sample_rows({table}, {limit})"),
-            ToolCall::Explain { .. } => "explain(…)".to_string(),
+            // The statement is the whole point of an explain: seeing which one the model is
+            // weighing is what makes the tool line worth reading at all.
+            ToolCall::Explain { sql } => format!("explain({})", one_line(sql, 96)),
             ToolCall::SearchHistory { query, .. } => format!("search_history({query:?})"),
         }
     }
+}
+
+/// Collapse SQL onto one line and cap it, for a transcript line that must not wrap.
+fn one_line(sql: &str, max: usize) -> String {
+    let flat = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let kept: String = flat.chars().take(max.saturating_sub(1)).collect();
+    format!("{kept}…")
 }
 
 /// What goes back to the model as a `tool_result` content block.

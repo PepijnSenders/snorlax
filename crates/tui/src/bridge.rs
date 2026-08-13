@@ -668,8 +668,13 @@ async fn submit_prompt(shared: &Arc<Shared>, request: snorlax_core::PromptReques
                     TurnUpdate::ToolCall(call) => {
                         shared.send(AppEvent::LlmToolCall { request_id, call });
                     }
-                    TurnUpdate::ToolResult { tool, ok } => {
-                        shared.send(AppEvent::LlmToolResult { request_id, tool, ok });
+                    TurnUpdate::ToolResult { tool, ok, detail } => {
+                        shared.send(AppEvent::LlmToolResult {
+                            request_id,
+                            tool,
+                            ok,
+                            detail,
+                        });
                     }
                     TurnUpdate::Plan(plan) => {
                         shared.send(AppEvent::LlmPlanReady { request_id, plan });

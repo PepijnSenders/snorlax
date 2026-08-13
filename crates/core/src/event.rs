@@ -90,6 +90,9 @@ pub enum AppEvent {
         tool: &'static str,
         /// False when the tool returned an error to the model.
         ok: bool,
+        /// What went wrong, when it did. The model recovers on its own, but a silent red mark
+        /// leaves no way to tell a refused statement from a broken one.
+        detail: Option<String>,
     },
     /// The model finalized; the plan validated.
     LlmPlanReady {

@@ -94,6 +94,18 @@ pub struct AppState {
     quit_ticks: usize,
 }
 
+/// First line of a multi-line error, capped — enough to say what happened without a wall of text.
+#[must_use]
+pub fn first_line(text: &str) -> String {
+    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let line = line.trim();
+    if line.chars().count() <= 140 {
+        return line.to_string();
+    }
+    let kept: String = line.chars().take(139).collect();
+    format!("{kept}…")
+}
+
 /// Whether a result is worth a second opinion.
 ///
 /// Two cheap signals, both of which produced real confusion: nothing came back at all, or a
@@ -362,11 +374,22 @@ impl AppState {
                 });
                 Vec::new()
             }
-            AppEvent::LlmToolResult { request_id, ok, .. } => {
+            AppEvent::LlmToolResult {
+                request_id,
+                ok,
+                detail,
+                ..
+            } => {
                 if self.is_stale(request_id) {
                     return Vec::new();
                 }
                 self.transcript.finish_tool(ok);
+                // The model recovers from a failed tool on its own, so this is not an error line —
+                // but it should say what happened rather than leaving a bare red mark.
+                if let Some(detail) = detail.filter(|_| !ok) {
+                    self.transcript
+                        .push(Turn::Info(format!("↳ {}", first_line(&detail))));
+                }
                 Vec::new()
             }
             AppEvent::LlmPlanReady { request_id, plan } => {

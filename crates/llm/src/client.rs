@@ -155,9 +155,18 @@ impl LlmClient {
                             .iter()
                             .find(|(id, _)| id == &response.call_id)
                             .map_or("unknown", |(_, call)| call.name());
+                        if response.is_error {
+                            log::warn(
+                                "llm",
+                                format!("tool {tool} failed: {}", response.content.trim()),
+                            );
+                        }
                         let _ = tx.send(TurnUpdate::ToolResult {
                             tool,
                             ok: !response.is_error,
+                            detail: response
+                                .is_error
+                                .then(|| response.content.trim().to_string()),
                         });
                     }
                     messages.push(crate::tools::tool_results_message(&responses));
@@ -331,6 +340,8 @@ pub enum TurnUpdate {
         tool: &'static str,
         /// False when the tool returned an error to the model.
         ok: bool,
+        /// The error the tool handed back, when it failed.
+        detail: Option<String>,
     },
     /// The turn finished and the output validated.
     Plan(Box<QueryPlan>),
